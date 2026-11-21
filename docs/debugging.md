@@ -31,6 +31,16 @@ Use this workflow to separate environment problems from real AC failures and ite
 4. **Full run (no `--ac`, no `--debug`):**
    Run the full ticket without `--ac` or `--debug` so the result is recorded in `.proofs/<ID>/ledger.json` and included in `--summary`.
 
+## Using dev tools to go faster
+
+Local dev tools are allowed during testing and authoring so setup and iteration stay fast:
+
+- **Faster startup and iteration:** use dev servers, SHA-keyed build caches, or `--serve` instead of rebuilding from scratch on every edit.
+- **Faster test setup:** use fixture/seeding scripts, test-support routes, or `page.route(...)` to stub unrelated third-party requests rather than clicking through unrelated prerequisite screens.
+- **Faster diagnosis:** use browser DevTools, Playwright's trace viewer on `diagnostics/bdd/playwright/`, and `--ac` + `--debug` to inspect failures directly.
+
+Keep one boundary: dev tools may speed up setup, startup, and inspection, but must never mock out or bypass the actual behavior claimed by the AC.
+
 ## Reading private diagnostics
 
 `report.md` is intentionally redacted (only typed facts, static reason codes, and `proofSafe` startup messages). Raw failure details live in `<run-dir>/diagnostics/` (`0o600` permissions, inside `.proofs-out/<ID>/<run-id>/diagnostics/`):

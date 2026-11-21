@@ -39,7 +39,7 @@ requests (`proof.json` and `.bru` files, see [`api/README.md`](api/README.md)) f
 precondition is missing, block instead of failing: `proof.block('reason')`, where the reason starts with a lowercase letter (`a-z`), followed by lowercase letters,
 digits and underscores, at most 48 characters, with no credential text (anything else is shown as
 `unmet_prerequisite`). For `--worktree` runs, add `runtimeOptions.services` to the manifest (see "Built-in runtime"
-in the README). Never put credentials or customer data in a manifest, check or fixture.
+in the README). Dev tools (dev servers, build caches, seeding scripts, test-support endpoints, browser DevTools, or `page.route(...)` stubs for unrelated third-party requests) are allowed to keep setup and testing fast, as long as the check still exercises the real behavior claimed by the AC. Never put credentials or customer data in a manifest, check or fixture.
 
 ## Step 3: run it
 
