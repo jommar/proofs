@@ -5,8 +5,11 @@ description: "Test a ticket's acceptance criteria (ACs) with this harness: `node
 
 # proofs
 
-Runs a ticket's checks against **one target** and writes one Result per AC. The reference is `README.md`;
-this file is the procedure.
+Runs a ticket's checks against **one target** and writes one Result per AC. The reference is [`README.md`](README.md);
+this file is the procedure. For a fresh workspace or machine, check [`docs/workspace-setup.md`](docs/workspace-setup.md)
+first (dependencies, `.gitignore`, `.proofs/`, optional `targets.json`); see also
+[`docs/targets-and-sources.md`](docs/targets-and-sources.md), [`docs/debugging.md`](docs/debugging.md), and
+[`docs/custom-runtime.md`](docs/custom-runtime.md).
 
 `<ID>` is the ticket key (for example `TEAM-42`): take it from the prompt, or from the branch or worktree name;
 if it is ambiguous, ask. It names the check folder `.proofs/<ID>/` and the `run.mjs` argument, and must match exactly.
@@ -31,9 +34,9 @@ data from the source database, declare it in `sourceRequires` (a read-only probe
 
 ## Step 2: write the checks
 
-In `.proofs/<ID>/` (gitignored): `bdd/` Playwright specs (`*.spec.{mjs,js,ts}`) for what a user sees in a browser, `api/` Bruno
-requests for HTTP behavior, `fixtures/` synthetic CSVs. Tag each test with its AC (`{ tag: '@AC1' }`). When a
-precondition is missing, block instead of failing: `proof.block('reason')`, where the reason is lowercase letters,
+In `.proofs/<ID>/`: `bdd/` Playwright specs (`*.spec.{mjs,js,ts}`, see [`bdd/README.md`](bdd/README.md)) for what a user sees in a browser, `api/` Bruno
+requests (`proof.json` and `.bru` files, see [`api/README.md`](api/README.md)) for HTTP behavior, `fixtures/` synthetic CSVs. Tag each test with its AC (`{ tag: '@AC1' }`). When a
+precondition is missing, block instead of failing: `proof.block('reason')`, where the reason starts with a lowercase letter (`a-z`), followed by lowercase letters,
 digits and underscores, at most 48 characters, with no credential text (anything else is shown as
 `unmet_prerequisite`). For `--worktree` runs, add `runtimeOptions.services` to the manifest (see "Built-in runtime"
 in the README). Never put credentials or customer data in a manifest, check or fixture.
@@ -70,7 +73,7 @@ Targets and flags:
 - `--only bdd|api` limits adapters. An empty `bdd/` or `api/` folder is skipped with a `Warning:` (its ACs stay Uncovered), so `--only` is not needed to step around it. `--runtime <file>` uses a custom runtime.
 - `--serve` keeps a local `--worktree` sandbox running until `Ctrl-C` and prints the matching `--url` iterate command so you can fix and re-run checks without restarting services.
 - `--ac AC1,AC3` runs only the listed ACs and marks unselected ACs as `Skipped — filtered out by --ac` (partial run; never treat as full ticket proof).
-- `--debug` retains private `0o600` diagnostics (`<run-dir>/diagnostics/`: `service.log`, `playwright.log`, `bdd-failures.json`, `api.log`, and Playwright failure traces/screenshots) even on a passing run. Any failing or blocked run (including a failed `--check`) automatically retains non-empty diagnostics there while keeping `report.md` strictly redacted.
+- `--debug` retains private `0o600` diagnostics (`<run-dir>/diagnostics/`: `service.log`, `bdd/playwright.log`, `bdd/bdd-failures.json`, `bdd/stdio.log`, `api/api.log`, `api/stdio.log`, plus Playwright failure traces/screenshots under `bdd/playwright/`) even on a passing run. Any failing or blocked run (including a failed `--check`) automatically retains non-empty log diagnostics there while keeping `report.md` strictly redacted; Playwright traces and screenshots are captured on failure only when `--debug` is set.
 
 ## Compare a feature branch with its base
 
