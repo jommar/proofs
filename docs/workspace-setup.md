@@ -8,7 +8,7 @@ Use this checklist when adopting `proofs` in a fresh workspace or on a new machi
 | --- | --- | --- | --- |
 | `.proofs/` | You or an agent | Yes (workspace root) | Optional (private by default, or selectively track profiles, shared helpers, and tickets) |
 | `.proofs/targets.json` | You or an agent | Optional (if you use `--target`) | Yes (secret-free; unknown keys are rejected) |
-| `.proofs/<ID>/` | Agent / author per ticket | No (created per ticket) | Optional (never commit secrets or real customer data) |
+| `.proofs/<ID>/` | Agent / author per ticket | No (created per ticket) | Optional (never commit secrets or real customer data; ignore `ledger.json` unless you run with `--redact`) |
 | `.proofs-out/` | `run.mjs` automatically (`0o700`) | **No** | **Never** (contains reports, runs index, and private `diagnostics/`) |
 | `.proofs-runtime/` | You or an agent | **No** (only if you outgrow the built-in runtime) | Optional (track only non-secret runtime modules) |
 | `.env` | You (local credentials) | Optional (if not exported in shell) | **Never** |
@@ -59,6 +59,8 @@ In your workspace root `.gitignore`, always ignore `.proofs-out/` and `.env`. Ch
 /.proofs/**/node_modules/
 /.proofs/**/.runs.lock/
 /.proofs/**/*.tmp
+# Ignore ledger.json unless every run uses --redact (default ledger.json is unredacted, mode 0o600).
+/.proofs/**/ledger.json
 /.proofs-runtime/*
 !/.proofs-runtime/runtime.mjs
 !/.proofs-runtime/README.md

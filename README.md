@@ -36,7 +36,9 @@ node proofs/run.mjs TEAM-42 --worktree ~/work/app-feature --serve   # keep the l
 node proofs/run.mjs TEAM-42 --url http://127.0.0.1:4100 --ac AC1 --debug  # iterate on one AC with private failure diagnostics
 node proofs/run.mjs TEAM-42 --target dev --plan                     # a profile supplies urls, context, logins and capabilities
 node proofs/run.mjs TEAM-42 --target dev --persona driver           # one persona per run
+node proofs/run.mjs TEAM-42 --target dev --redact                   # redact credentials, values, paths and diagnostics for sharing
 node proofs/run.mjs TEAM-42 --summary                               # AC x target matrix and a ticket comment from every recorded run
+node proofs/run.mjs TEAM-42 --summary --before <sha> --after <sha>  # pick specific local commit sets for Before and After
 node proofs/run.mjs --help                                          # flags by purpose, examples, and the tickets in .proofs/
 ```
 
@@ -59,10 +61,10 @@ The command exits nonzero for any blocker, uncovered AC or nonpassing result; Sk
 
 **Is the environment broken, or did the AC fail?** `--plan` and `--check` both collect every problem they can find in one pass instead of stopping at the first, and list them as `Problem:` and `Warning:` lines (a problem makes the exit code nonzero):
 
-- `--plan` (offline, starts nothing): login variables set, target profile fields still required, source password variable set, the chosen source qualifying for the ticket's fixtures (see [Data sources](#data-sources)), dirty or untracked checkouts (a warning, or a problem with `--require-clean`), `--expect-commit` contained in the checkout, and, for the built-in runtime, `passEnv` variables (warning) and `link` targets (problem).
+- `--plan` (offline, starts nothing): login variables set, target profile fields still required (including required `null` `context` keys in both `--url` and `--worktree` modes), source password variable set, the chosen source qualifying for the ticket's fixtures (see [Data sources](#data-sources)), dirty or untracked checkouts (a warning, or a problem with `--require-clean`), `--expect-commit` contained in the checkout, static validation of `bdd/` specs (unknown `@AC` tags, multiple distinct `@AC` tags on one test) and `api/` checks (`proof.json` schema, `.bru` parsing, unique `meta.seq`, AC ID membership, and `auth: "runtime"` in `--url` mode with `PROOF_API_HEADERS` unset), warnings for applicable ACs with no covering check, and, for the built-in runtime, `passEnv` variables (warning) and `link` targets (problem).
 - `--check` runs the same checks, then the runtime's own `preflight()` hook if it has one (see [Write a custom runtime](#write-a-custom-runtime)), then starts the checkout (or, with `--url`, probes each origin), and prints `ready`, `ready with warnings` or `NOT READY — <causes>`. With problems found before startup, a local sandbox is not started. An origin that answers HTTP 401 or 403 is reported as reachable but unauthenticated: `--check` does not log in, so the login itself is not verified.
 
-A startup failure in a report names the service, step and exit code, for example `app: setup command 2 failed (exited with code 3)`; command text and output are never shown. Local runs do not need the commit pushed: the harness exports the checkout's committed `HEAD`. Problems that make a run meaningless (a required profile field, `--require-clean`, a source password that cannot be resolved, `--expect-commit` on the wrong checkout) also stop a real run before anything starts.
+By default, startup and adapter failures include full diagnostic details (expanded commands, output snippets, error messages, and actual-versus-expected assertions) so local debugging has full fidelity. Passing `--redact` restores the strict redacted counterpart: startup failures show only `proofSafe` service, step and exit code (for example `app: setup command 2 failed (exited with code 3)`), secrets are scrubbed, and command text/output stay out of `report.md`. Local runs do not need the commit pushed: the harness exports the checkout's committed `HEAD`. Problems that make a run meaningless (a required profile field, `--require-clean`, a source password that cannot be resolved, `--expect-commit` on the wrong checkout) also stop a real run before anything starts.
 
 `--only bdd` or `--only api` (repeatable) runs just those adapters; the other ACs report as uncovered. Use it to keep a read-only run away from checks that write.
 
@@ -70,7 +72,7 @@ An adapter folder (`bdd/` or `api/`) that holds no check files is treated as abs
 
 `--ac AC1,AC3` (repeatable) runs only the listed ACs and marks unselected ACs as skipped (partial run). Combine with `--serve` (which keeps a local `--worktree` sandbox running until `Ctrl-C` and prints the matching `--url` iterate command) to debug checks without restarting services each time.
 
-`--debug` retains private local diagnostics (`0o600` files under `<run-dir>/diagnostics/`: `service.log`, `bdd/playwright.log`, `bdd/bdd-failures.json`, `bdd/stdio.log`, `api/api.log`, `api/stdio.log`, plus Playwright failure traces/screenshots under `bdd/playwright/`) even on a passing run. Any failing or blocked run (including a failed `--check`) automatically retains non-empty log diagnostics there while keeping `report.md` strictly redacted; Playwright traces and screenshots are captured on failure only when `--debug` is set. Each report and `runs.json` entry records total and per-phase durations (`startup`, adapters, `teardown`). See [`docs/debugging.md`](docs/debugging.md) for the full `--plan` -> `--check` -> `--serve` troubleshooting loop.
+`--debug` enables Playwright failure traces/screenshots under `diagnostics/bdd/playwright/` and logs passing HTTP requests (status, content-type, headers and response body snippet) into `diagnostics/api/api.log`; under `--redact`, it also keeps private `0o600` diagnostics on passing runs. By default (unredacted), any run retains non-empty log diagnostics under `<run-dir>/diagnostics/` (`service.log`, `bdd/playwright.log`, `bdd/bdd-failures.json`, `bdd/stdio.log`, `api/api.log`, `api/stdio.log`) and `.proofs-out/dashboard.html` embeds text diagnostic files; passing `--redact` (propagated as `PROOF_REDACT=1` to adapters) retains diagnostics only on failure or `--debug`, keeps `report.md` strictly redacted, and omits diagnostics from `dashboard.html`. Each report and `runs.json` entry records total and per-phase durations (`startup`, adapters, `teardown`). See [`docs/debugging.md`](docs/debugging.md) for the full `--plan` -> `--check` -> `--serve` troubleshooting loop.
 
 While a run is in progress, `runs.json` holds a `running` entry for it (start time, settings, current phase, the runner's pid and a heartbeat updated every 15 seconds) and `.proofs-out/dashboard.html` is rebuilt at each phase (`setup`, `startup`, then each adapter, `teardown`), so the page shows the run, its phase and elapsed time and reloads itself every 5 seconds while anything is running. The entry becomes the normal record when the run ends. A running entry whose process is gone or whose heartbeat is over a minute old shows as `interrupted`. Progress is phase-level, not per AC, and a failed progress write is only a warning. `--check` and `--serve` show no progress, and the ledger only ever gets finished runs.
 
@@ -81,6 +83,8 @@ The console follows the same phases. A run prints `Run <run-id> started (pid <pi
 `--worktree [app=]<dir>` tests one checkout. The directory must be a Git checkout root; its committed `HEAD` is exported and started with the manifest's `runtimeOptions.services` recipe (see [Built-in runtime](#built-in-runtime)). The report lists each checkout's commit and whether it was clean; uncommitted changes are not tested. Leave the app name off when the manifest has one app; otherwise name each one (`--worktree web=<dir> --worktree api=<dir>`).
 
 `--login <userVar>,<passVar>` names the two environment variables that hold the username and password (never the values). It overrides the manifest's `login` and works with both `--worktree` and `--url`.
+
+`--context key=value` (repeatable) also works in `--worktree` mode, merging lowest-to-highest: `manifest.runtimeOptions.context` < `profile.context` (non-null defaults) < CLI `--context`. Resolved values reach adapters as `PROOF_CONTEXT_<KEY>` (overlaid onto custom runtime `sandbox.env` too) and are recorded in `--plan`, `report.md`, `runs.json`, and `ledger.json`.
 
 The runtime is chosen in this order: `--runtime <path>`, `PROOFS_RUNTIME`, `.proofs-runtime/runtime.mjs`, then the built-in runtime. `--plan` prints which one.
 
@@ -98,14 +102,14 @@ node proofs/run.mjs TEAM-42 --url web=https://dev.example.com --url api=https://
 - `--context key=value` becomes `PROOF_CONTEXT_<KEY>` (for example a tenant or client slug).
 - `--branch <name>` is a label printed in the report for the branch the environment is expected to serve. It is not verified; the harness cannot see what a remote environment deployed.
 - **Logins** are never values in a flag or manifest. Either set `PROOF_USERNAME` and `PROOF_PASSWORD` (browser checks), or use `--login` or a top-level `"login": { "usernameEnv": "APP_DEV_USER", "passwordEnv": "APP_DEV_PASS" }` in the manifest to name the variables that hold them. For API folders with `"auth": "runtime"`, set `PROOF_API_HEADERS` (a JSON map from URL name to `authorization` or `cookie` headers).
-- The variables come from your environment, then from `<workspace>/.env`. The file is plain `KEY=VALUE` lines (quotes allowed, no expansion) and the real environment wins. Only the variables the harness looks up are used, and values never appear in reports or output.
+- The variables come from your environment, then from `<workspace>/.env`. The file is plain `KEY=VALUE` lines (quotes allowed, no expansion) and the real environment wins. Only the variables the harness looks up are used. Pass `--redact` when you need credentials and sensitive values withheld from reports, ledgers, and output.
 - TLS is verified. For a private CA set `NODE_EXTRA_CA_CERTS=<absolute path>`. `--insecure-tls` skips certificate checks (for example a local mkcert setup); use it only on environments you control.
 - The adapters can reach only the origins you listed. **Checks that create or change data change that environment**, so mark them `"writes": true` (a profile then has to allow writes) and never aim a write check at production.
 - The report says no revision was pinned: it describes what the environment served during the run.
 
 ## Target profiles
 
-A tracked, secret-free `.proofs/targets.json` file names each environment once so `--target <name>` supplies origins (`urls`), non-secret `context` and `insecureTls` (`--url` mode only), `login` and `personas` variable names, `capabilities` (including `writes`), local data `sources`, and an optional `version` endpoint for `--expect-commit <sha>`. Unknown fields are rejected so a secret cannot slip in, and explicit CLI flags override profile values. See [`docs/targets-and-sources.md`](docs/targets-and-sources.md) for the full schema, multi-environment example, and rules.
+A tracked, secret-free `.proofs/targets.json` file names each environment once so `--target <name>` supplies origins (`urls`), non-secret `context` (both `--url` and `--worktree` modes), `insecureTls` (`--url` mode only), `login` and `personas` variable names, `capabilities` (including `writes`), local data `sources`, and an optional `version` endpoint for `--expect-commit <sha>`. Unknown fields are rejected so a secret cannot slip in, and explicit CLI flags override profile values. See [`docs/targets-and-sources.md`](docs/targets-and-sources.md) for the full schema, multi-environment example, and rules.
 
 ## Capabilities, writes and personas
 
@@ -117,15 +121,15 @@ For local `--worktree` runs, a profile can define named read-only `sources` (`pa
 
 ## Report inputs
 
-Each report has an `## Inputs` section with non-secret inputs only: the target profile and its file, the persona, context values (for example the tenant), the login variable **names** and whether they were set, the source name with its parsed host, port and database, capabilities, the detected build, and the values of variables the manifest lists in `recordEnv` (names whose values are safe to print; a value that contains a credential or URL credential characters is shown as `withheld`). Any known secret (login values, a source URL or password) is removed from the whole report.
+Each report has an `## Inputs` section recording the target profile and its file, the persona, context values (for example the tenant, in both `--url` and `--worktree` modes), login variables, the source, capabilities, the detected build, and `recordEnv` values. By default (unredacted), `## Inputs` includes resolved login credentials, full source URLs, and all set `recordEnv` values for local debugging. When `--redact` is passed, `## Inputs` holds non-secret inputs only (login variable names and set/unset state, parsed source host/port/database, `recordEnv` values matching a credential or URL credential characters shown as `withheld`), and every known secret is scrubbed from the entire report.
 
 ## Summarize a ticket across targets
 
-Every complete run is also appended to `.proofs/<ID>/ledger.json`, beside the ticket's inputs. It holds statuses, target, persona, origins, commits, build, source name, digest and the masked command line, never observed text or secrets, and it is never pruned, so you can track it in Git with the checks. `node proofs/run.mjs <ID> --summary` reads it and prints an AC x target matrix plus a ticket comment in Markdown:
+Every complete run is also appended to `.proofs/<ID>/ledger.json`, beside the ticket's inputs. Unlike `.proofs-out/runs.json` it is never pruned. By default `ledger.json` records full unredacted run details (unmasked commands, context, worktree paths, login/source/recorded values, observed text, and issues) at file mode `0o600` (and stays `0o600` as long as any entry has `redacted: false`). Pass `--redact` on runs when you want a secret-free `ledger.json` (`0o644` when all entries are redacted, with masked commands and no observed text or secrets) that is safe to track in Git. `node proofs/run.mjs <ID> --summary` reads it and prints an AC x target matrix plus a ticket comment in Markdown:
 
 - Only complete runs count; `--ac` and `--debug` runs are left out.
-- Per target it takes the latest run per persona and, per AC, the latest of those where the AC applied.
-- Two local runs on different commits become **Before** and **After** (with a Verdict column) when Git shows one commit is an ancestor of the other. They are the latest runs of each commit set in the whole ledger, so they may come from different sessions: each column line names its runs by date and short run id (`run 2026-11-20 0ac19f01`), and a line says so when the Before and After runs were started on different UTC dates.
+- Per target it takes the latest run per persona and, per AC, the latest of those where the AC applied. If an AC's required persona was never run on that target (and the AC is not blocked by a missing capability or denied writes), the cell renders `Not run (<persona>)` with a warning rather than collapsing into `N/A`.
+- Local runs on different commits become **Before** and **After** (with a Verdict column) when Git shows one commit is an ancestor of the other. If the ledger holds more than two local commit sets, `--summary` compares the oldest ancestor to the newest commit set and warns about omitted sets; pass `--before <sha>` and/or `--after <sha>` to select specific commit sets explicitly. Each column line names its runs by date and short run id (`run 2026-11-20 0ac19f01`), and a line says so when the Before and After runs were started on different UTC dates.
 - Each profile without a complete run gets a `Not verified on <target>.` line, and a different proof inputs digest across runs is flagged.
 
 ## Write a ticket's proofs
@@ -210,15 +214,15 @@ To compare a base and a feature, run the same ticket on each checkout and compar
 
 | Path | Purpose |
 | --- | --- |
-| `run.mjs` | Main CLI entry point (`--worktree`, `--url`, `--target`, `--persona`, `--source`, `--plan`, `--check`, `--serve`, `--summary`, `--only`, `--ac`, `--debug`, `--help`). |
-| `lib/` | Argument parsing and offline preflight (`inputs.mjs`), target profiles and capabilities (`targets.mjs`), data sources and qualification (`sources.mjs`), input snapshot/digest (`snapshot.mjs`), origin validation (`origins.mjs`), command masking (`command.mjs`), evidence/report rendering (`evidence.mjs`), `runs.json` index (`runs.mjs`), live run progress (`progress.mjs`), durable per-ticket ledger (`ledger.mjs`), `--summary` matrix (`summary.mjs`), `--help` text (`help.mjs`), self-contained HTML dashboard (`dashboard.mjs`). |
+| `run.mjs` | Main CLI entry point (`--worktree`, `--url`, `--target`, `--persona`, `--source`, `--context`, `--plan`, `--check`, `--serve`, `--summary`, `--before`, `--after`, `--only`, `--ac`, `--debug`, `--redact`, `--help`). |
+| `lib/` | Argument parsing and offline preflight (`inputs.mjs`), target profiles and capabilities (`targets.mjs`), data sources and qualification (`sources.mjs`), input snapshot/digest (`snapshot.mjs`), origin validation (`origins.mjs`), command formatting/masking (`command.mjs`), evidence/report rendering (`evidence.mjs`), `runs.json` index (`runs.mjs`), live run progress (`progress.mjs`), durable per-ticket ledger (`ledger.mjs`), `--summary` matrix (`summary.mjs`), `--help` text (`help.mjs`), self-contained HTML dashboard (`dashboard.mjs`). |
 | `runtime/` | Built-in local process runtime (`command.mjs`) — see [`runtime/README.md`](runtime/README.md). |
-| `bdd/` | Plain Playwright browser adapter (`run.mjs`, `fixtures.mjs`, `loopback.mjs`, `reporter.mjs`), see [`bdd/README.md`](bdd/README.md). |
-| `api/` | Declarative Bruno HTTP adapter (`run.mjs`) — see [`api/README.md`](api/README.md). |
+| `bdd/` | Plain Playwright browser adapter (`run.mjs`, `tags.mjs`, `fixtures.mjs`, `loopback.mjs`, `reporter.mjs`) — see [`bdd/README.md`](bdd/README.md). |
+| `api/` | Declarative Bruno HTTP adapter (`run.mjs`, `validate.mjs`, `bruno.mjs`, `local-http.mjs`) — see [`api/README.md`](api/README.md). |
 | `test/` | Harness unit/integration tests (`runner.test.mjs`, `targets.test.mjs`, `command-runtime.test.mjs`, `command.test.mjs`, `dashboard.test.mjs`, `progress.test.mjs`). |
 | `examples/` | Self-contained end-to-end demo (`built-in-demo.mjs`). |
 | `docs/` | Guides: [`workspace-setup.md`](docs/workspace-setup.md) (first-time setup), [`targets-and-sources.md`](docs/targets-and-sources.md) (profiles, personas, sources), [`custom-runtime.md`](docs/custom-runtime.md) (custom runtimes), [`debugging.md`](docs/debugging.md) (troubleshooting and `--serve` loop). |
-| `dashboard.mjs` | Rebuilds the offline `.proofs-out/dashboard.html` dashboard from `runs.json` and redacted `report.md` files (also auto-updated during and after each run; pass `--out .proofs-out` when using a workspace-level `.proofs/`). |
+| `dashboard.mjs` | Rebuilds the offline `.proofs-out/dashboard.html` dashboard from `runs.json`, `report.md`, and embedded text `diagnostics/` (unredacted by default; pass `--redact` to sanitize; also auto-updated during and after each run; pass `--out .proofs-out` when using a workspace-level `.proofs/`). |
 | `prune.mjs` | Cleans unindexed run folders older than 24 hours from `.proofs-out/` (`--yes` to delete; pass `--out .proofs-out` for a workspace-level `.proofs/`). |
 | `CHANGELOG.md` | Notable changes to the harness. |
 

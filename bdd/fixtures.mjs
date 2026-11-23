@@ -46,11 +46,11 @@ export const test = base.extend({
         if (typeof condition !== 'boolean' || !safeFacts(facts)) {
           throw new Error('Invalid proof observation');
         }
-        record(info, condition ? 'pass' : 'fail', { ...facts });
+        const observed = facts && typeof facts === 'object' && !Array.isArray(facts) ? { ...facts } : facts;
+        record(info, condition ? 'pass' : 'fail', observed);
         if (!condition) throw new Error('Proof condition did not hold');
       },
       block(reason) {
-        // A short static code, not an exception, URL, credential or UI string.
         record(info, 'blocked', { reason: safeReason(reason) });
         info.skip(true);
       },

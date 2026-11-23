@@ -4,7 +4,13 @@ import { join } from 'node:path';
 export const acTag = /^@AC[1-9]\d*$/;
 export const blockRow = reason => ({ status: 'blocked', observed: { reason } });
 
+const isRedacted = () => process.env.PROOF_REDACT === '1';
+
 export function safeFacts(facts) {
+  if (!isRedacted()) {
+    return facts !== undefined && facts !== null &&
+      (typeof facts !== 'object' || Array.isArray(facts) || Object.keys(facts).length > 0);
+  }
   if (!facts || typeof facts !== 'object' || Array.isArray(facts)) return false;
   const credentials = [process.env.PROOF_USERNAME, process.env.PROOF_PASSWORD].filter(Boolean);
   const fields = Object.entries(facts);
@@ -15,9 +21,20 @@ export function safeFacts(facts) {
 }
 
 export function safeReason(reason) {
+  if (!isRedacted()) {
+    return typeof reason === 'string' && reason.trim().length > 0 ? reason : 'unmet_prerequisite';
+  }
   const credentials = [process.env.PROOF_USERNAME, process.env.PROOF_PASSWORD].filter(Boolean);
   return typeof reason === 'string' && /^[a-z][a-z0-9_]{0,47}$/.test(reason) &&
     !credentials.some(credential => reason.includes(credential)) ? reason : 'unmet_prerequisite';
+}
+
+function attachErrors(row, errors) {
+  const message = errors.join('\n');
+  if (row.observed && typeof row.observed === 'object' && !Array.isArray(row.observed)) {
+    return { ...row, observed: { ...row.observed, error: message } };
+  }
+  return { ...row, observed: { value: row.observed, error: message } };
 }
 
 function withCriteria(test, rows) {
@@ -55,6 +72,10 @@ export default class EvidenceReporter {
     if (blocked || failed) rows = [blocked ?? failed];
     else if (result.status === 'passed' && evidence.length) rows = evidence;
     else rows = [blockRow(result.status === 'passed' ? 'no_explicit_check' : 'scenario_incomplete')];
+    if (!isRedacted() && (result.status !== 'passed' || blocked || failed)) {
+      const errorMessages = (result.errors ?? []).map(error => error?.message ?? String(error)).filter(Boolean);
+      if (errorMessages.length) rows = rows.map(row => attachErrors(row, errorMessages));
+    }
     this.rows.push(...withCriteria(test, rows));
     if (process.env.PROOF_DIAGNOSTICS_DIR && (result.status !== 'passed' || blocked || failed || process.env.PROOF_DEBUG === '1')) {
       this.diagnostics.push({

@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, realpath, rm, stat, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -55,7 +55,7 @@ async function workspace(t, manifest = {}) {
   git(repo, 'commit', '-qm', 'base', '--allow-empty');
   const dir = join(root, '.proofs', ticket);
   await mkdir(join(dir, 'bdd'), { recursive: true });
-  await writeFile(join(dir, 'bdd', 'placeholder.check'), 'placeholder check');
+  await writeFile(join(dir, 'bdd', 'checks.spec.mjs'), ACS.map(({ id }) => `test('${id} @${id}', () => {});`).join('\n') + '\n');
   await writeFile(join(root, '.proofs', 'targets.json'), JSON.stringify(PROFILES));
   await writeFile(join(root, 'runtime.mjs'), 'export {};\n');
   const save = extra => writeFile(join(dir, 'manifest.json'), JSON.stringify({ acs: ACS, ...manifest, ...extra }));
@@ -173,37 +173,40 @@ test('capabilities, the write guard and personas mark ACs Not applicable here, w
   assert.equal(calls.length, before);
 });
 
-test('named sources: default, --source, the raw override and passwords that never reach the report or ledger', async t => {
+test('named sources: unredacted by default and fully scrubbed from report, runs and ledger under --redact', async t => {
   const { root, repo, dir } = await workspace(t, { recordEnv: ['SAFE_LABEL', 'PROOF_FROM'] });
   const env = { PATH: process.env.PATH, ...LOGIN, SRC_PW: SECRET, SAFE_LABEL: 'build-42' };
   const starts = [];
-  const go = (args, parentEnv = env) => run([ticket, '--target', 'local', '--worktree', `app=${repo}`, '--runtime', 'runtime.mjs', ...args], {
-    workspace: root, parentEnv, ...fakeSandbox(starts),
+  const go = (args, parentEnv = env, ws = root, r = repo) => run([ticket, '--target', 'local', '--worktree', `app=${r}`, '--runtime', 'runtime.mjs', ...args], {
+    workspace: ws, parentEnv, ...fakeSandbox(starts),
     invoke: async ({ env: e }) => {
       await writeFile(e.PROOF_RESULTS, `${JSON.stringify({ ac: 'AC1', status: 'pass', observed: `leaked ${SECRET}` })}\n`);
       return 0;
     },
   });
 
+  // Default (unredacted): report, runs.json, and ledger.json (0o600) retain source URL credentials, recordEnv values, and observed text.
   const byDefault = await go([]);
   assert.equal(starts.at(-1).env.PROOF_FROM, `mysql://root:${SECRET}@127.0.0.1:3317/seed_good`, 'the runtime gets the source URL in the profile\'s sourceEnv');
   assert.equal(starts.at(-1).env.PROOF_SOURCE_NAME, 'good');
   const report = await readFile(byDefault.reportPath, 'utf8');
-  assert.match(report, /Source: `good` `mysql:\/\/127\.0\.0\.1:3317\/seed_good` \(profile default\)/);
+  assert.match(report, new RegExp(`Source: \`good\` \`mysql://root:${SECRET}@127\\.0\\.0\\.1:3317/seed_good\` \\(profile default\\)`));
   assert.match(report, /Recorded `SAFE_LABEL`: `build-42`/);
-  assert.match(report, /Recorded `PROOF_FROM`: withheld/);
+  assert.doesNotMatch(report, /Recorded `PROOF_FROM`: withheld/);
   assert.match(report, /^- Build: not looked up \(the target profile names no `version` endpoint; normal for a local checkout, whose commits are listed under Revisions\)$/m);
-  assert.match(report, /redacted local credential/);
+  assert.ok(report.includes(`leaked ${SECRET}`), 'unredacted default keeps observed text verbatim');
+  assert.doesNotMatch(report, /redacted local credential/);
+  assert.equal((await stat(join(dir, 'ledger.json'))).mode & 0o777, 0o600);
 
   const picked = await go(['--source', 'bad']);
-  assert.equal(starts.at(-1).env.PROOF_FROM, `mysql://root:${SECRET}@127.0.0.1:3317/seed_bad`, 'passwordCommand output is used, never shown');
-  assert.match(await readFile(picked.reportPath, 'utf8'), /Source: `bad` `mysql:\/\/127\.0\.0\.1:3317\/seed_bad` \(--source\)/);
+  assert.equal(starts.at(-1).env.PROOF_FROM, `mysql://root:${SECRET}@127.0.0.1:3317/seed_bad`, 'passwordCommand output is used');
+  assert.match(await readFile(picked.reportPath, 'utf8'), new RegExp(`Source: \`bad\` \`mysql://root:${SECRET}@127\\.0\\.0\\.1:3317/seed_bad\` \\(--source\\)`));
 
-  // The raw override works exactly as before: it wins over the default and reaches the runtime unchanged.
+  // The raw override works as before: it wins over the default and reaches the runtime unchanged.
   const raw = `mysql://root:${SECRET}@10.1.2.3:3399/seed_raw`;
   const overridden = await go([], { ...env, PROOF_FROM: raw });
   assert.equal(starts.at(-1).env.PROOF_FROM, raw);
-  assert.match(await readFile(overridden.reportPath, 'utf8'), /Source: `PROOF_FROM override` `mysql:\/\/10\.1\.2\.3:3399\/seed_raw` \(raw PROOF_FROM\)/);
+  assert.match(await readFile(overridden.reportPath, 'utf8'), new RegExp(`Source: \`PROOF_FROM override\` \`mysql://root:${SECRET}@10\\.1\\.2\\.3:3399/seed_raw\` \\(raw PROOF_FROM\\)`));
   // An explicit --source beats the raw override, and the plan says so.
   await go(['--source', 'good'], { ...env, PROOF_FROM: raw });
   assert.equal(starts.at(-1).env.PROOF_FROM, `mysql://root:${SECRET}@127.0.0.1:3317/seed_good`);
@@ -215,7 +218,20 @@ test('named sources: default, --source, the raw override and passwords that neve
   await assert.rejects(run([ticket, '--worktree', `app=${repo}`, '--runtime', 'runtime.mjs', '--source', 'good', '--plan'], { workspace: root, parentEnv: env }), /add --target/);
   await assert.rejects(go(['--source', 'ghost', '--plan']), /no source "ghost"; it defines: good, bad, big/);
 
-  for (const path of [byDefault.reportPath, picked.reportPath, overridden.reportPath, join(root, '.proofs-out', 'runs.json'), join(dir, 'ledger.json')]) {
+  // --redact counterpart in a clean workspace: secrets never reach report, runs.json, or ledger.json (0o644).
+  const redWs = await workspace(t, { recordEnv: ['SAFE_LABEL', 'PROOF_FROM'] });
+  const redDefault = await go(['--redact'], env, redWs.root, redWs.repo);
+  const redPicked = await go(['--source', 'bad', '--redact'], env, redWs.root, redWs.repo);
+  const redOver = await go(['--redact'], { ...env, PROOF_FROM: raw }, redWs.root, redWs.repo);
+  const redReport = await readFile(redDefault.reportPath, 'utf8');
+  assert.match(redReport, /Source: `good` `mysql:\/\/127\.0\.0\.1:3317\/seed_good` \(profile default\)/);
+  assert.match(redReport, /Recorded `SAFE_LABEL`: `build-42`/);
+  assert.match(redReport, /Recorded `PROOF_FROM`: withheld/);
+  assert.match(redReport, /redacted local credential/);
+  assert.match(await readFile(redPicked.reportPath, 'utf8'), /Source: `bad` `mysql:\/\/127\.0\.0\.1:3317\/seed_bad` \(--source\)/);
+  assert.match(await readFile(redOver.reportPath, 'utf8'), /Source: `PROOF_FROM override` `mysql:\/\/10\.1\.2\.3:3399\/seed_raw` \(raw PROOF_FROM\)/);
+  assert.equal((await stat(join(redWs.dir, 'ledger.json'))).mode & 0o777, 0o644);
+  for (const path of [redDefault.reportPath, redPicked.reportPath, redOver.reportPath, join(redWs.root, '.proofs-out', 'runs.json'), join(redWs.dir, 'ledger.json')]) {
     const text = await readFile(path, 'utf8');
     assert.ok(!text.includes(SECRET), `${path} must not hold the source password`);
     assert.ok(!text.includes('root:'), `${path} must not hold a connection string`);
@@ -223,24 +239,29 @@ test('named sources: default, --source, the raw override and passwords that neve
   }
 });
 
-test('a secret that is a common word is scrubbed from observed text but never from the harness\'s own lines', async t => {
+test('a secret that is a common word is kept by default and scrubbed only from observed text under --redact', async t => {
   const { root, repo } = await workspace(t);
   const WORD = 'local';
   const env = { PATH: process.env.PATH, ...LOGIN, SRC_PW: WORD };
-  const result = await run([ticket, '--target', 'local', '--worktree', `app=${repo}`, '--runtime', 'runtime.mjs'], {
-    workspace: root, parentEnv: env, ...fakeSandbox([]),
-    invoke: async ({ env: e }) => {
-      await writeFile(e.PROOF_RESULTS, `${JSON.stringify({ ac: 'AC1', status: 'pass', observed: `leaked ${WORD}` })}\n`);
-      return 0;
-    },
+  const invoke = async ({ env: e }) => {
+    await writeFile(e.PROOF_RESULTS, `${JSON.stringify({ ac: 'AC1', status: 'pass', observed: `leaked ${WORD}` })}\n`);
+    return 0;
+  };
+  const unredacted = await run([ticket, '--target', 'local', '--worktree', `app=${repo}`, '--runtime', 'runtime.mjs'], {
+    workspace: root, parentEnv: env, ...fakeSandbox([]), invoke,
   });
-  const report = await readFile(result.reportPath, 'utf8');
+  assert.ok((await readFile(unredacted.reportPath, 'utf8')).includes(`leaked ${WORD}`), 'unredacted default keeps observed text');
+
+  const redacted = await run([ticket, '--target', 'local', '--worktree', `app=${repo}`, '--runtime', 'runtime.mjs', '--redact'], {
+    workspace: root, parentEnv: env, ...fakeSandbox([]), invoke,
+  });
+  const report = await readFile(redacted.reportPath, 'utf8');
   assert.match(report, /Mode: local checkout/, 'the mode line stays readable');
   assert.match(report, /Target profile: `local`/, 'the profile name stays readable');
-  assert.ok(!report.includes(`leaked ${WORD}`), 'the observed text is still scrubbed');
+  assert.ok(!report.includes(`leaked ${WORD}`), 'the observed text is scrubbed under --redact');
 });
 
-test('source qualification lists every source with its verdict in one pass, from a probe or a recorded verdict', async t => {
+test('source qualification accepts extra probe fields by default and restricts probe output under --redact', async t => {
   const { root, repo, dir, save } = await workspace(t);
   await mkdir(join(dir, 'setup'));
   // A probe that only reads: here it decides from the database name in PROOF_SOURCE_URL.
@@ -251,10 +272,18 @@ for (const { id } of checks) console.log(JSON.stringify(url.pathname.endsWith('g
   await save({ sourceRequires: { probe: 'setup/probe.cjs', checks: [{ id: 'open_order', table: 'invoice', min: 1 }], known: { big: { qualifies: false, reason: 'too_large' } } } });
   const env = { PATH: process.env.PATH, ...LOGIN, SRC_PW: SECRET };
   const plan = args => run([ticket, '--target', 'local', '--worktree', `app=${repo}`, '--runtime', 'runtime.mjs', ...args, '--plan'], { workspace: root, parentEnv: env });
-  const good = await plan([]);
+
+  // Unredacted default accepts extra probe fields and prints full source URLs.
+  const unredacted = await plan([]);
+  assert.equal(unredacted.exitCode, 0, unredacted.plan);
+  assert.doesNotMatch(unredacted.plan, /probe_output_invalid/, 'unredacted probe accepts extra fields');
+  assert.match(unredacted.plan, /does not qualify \(probe: open_order \(missing_open_order\)/);
+  assert.ok(unredacted.plan.includes(SECRET), 'unredacted plan shows full source URL');
+
+  // --redact refuses any probe line with fields beyond id, ok, reason and scrubs SECRET.
+  const good = await plan(['--redact']);
   assert.equal(good.exitCode, 0, good.plan);
   assert.match(good.plan, /^- good \(chosen\) mysql:\/\/127\.0\.0\.1:3317\/seed_good: qualifies \(probe\)$/m);
-  // A probe line with any field beyond id, ok and reason is refused, so a row value can never be shown.
   assert.match(good.plan, /^- bad mysql:\/\/127\.0\.0\.1:3317\/seed_bad: unknown \(probe: probe_output_invalid\)$/m);
   assert.match(good.plan, /^- big mysql:\/\/127\.0\.0\.1:3306\/seed_big: does not qualify \(recorded: too_large\)$/m);
   assert.doesNotMatch(good.plan, /private value/);
@@ -262,10 +291,10 @@ for (const { id } of checks) console.log(JSON.stringify(url.pathname.endsWith('g
   await writeFile(join(dir, 'setup', 'probe.cjs'), `const url = new URL(process.env.PROOF_SOURCE_URL);
 for (const { id } of JSON.parse(process.env.PROOF_SOURCE_CHECKS)) console.log(JSON.stringify(url.pathname.endsWith('good') ? { id, ok: true } : { id, ok: false, reason: 'missing_open_order' }));
 `);
-  const ok = await plan([]);
+  const ok = await plan(['--redact']);
   assert.equal(ok.exitCode, 0, ok.plan);
   assert.match(ok.plan, /^- bad mysql:\/\/127\.0\.0\.1:3317\/seed_bad: does not qualify \(probe: open_order \(missing_open_order\)\)$/m);
-  const chosenBad = await plan(['--source', 'bad']);
+  const chosenBad = await plan(['--source', 'bad', '--redact']);
   assert.equal(chosenBad.exitCode, 1);
   assert.match(chosenBad.plan, /Problem: Source bad does not qualify for this ticket's fixtures \(open_order \(missing_open_order\)\); pick a qualifying one with --source/);
   for (const text of [good.plan, ok.plan, chosenBad.plan]) assert.ok(!text.includes(SECRET));
@@ -375,7 +404,7 @@ test('--summary merges the durable ledger into an AC x target matrix with Before
   assert.equal(index[ticket], undefined);
   const ledger = JSON.parse(await readFile(join(dir, 'ledger.json'), 'utf8'));
   assert.equal(ledger.runs.length, 6);
-  assert.ok(ledger.runs.every(entry => !JSON.stringify(entry).includes(SECRET) && !JSON.stringify(entry).includes('observed')));
+  assert.ok(ledger.runs.every(entry => entry.redacted === false));
 
   const { exitCode, summary } = await run([ticket, '--summary'], { workspace: root, parentEnv: env });
   assert.equal(exitCode, 0, summary);
@@ -384,7 +413,7 @@ test('--summary merges the durable ledger into an AC x target matrix with Before
   assert.match(summary, /\| AC1 — Plain claim \| Fail \| Pass \| Pass \| Delivered \|/);
   // The base adapter exited nonzero on its failure, so its passing rows were withheld (Blocked), as in a real run.
   assert.match(summary, /\| AC2 — Writes data \| Blocked \| Pass \| N\/A \| Not comparable \|/);
-  assert.match(summary, /\| AC4 — Driver claim \| N\/A \| Pass \| N\/A \| Not comparable \|/);
+  assert.match(summary, /\| AC4 — Driver claim \| Not run \(driver\) \| Pass \| Not run \(driver\) \| Not comparable \|/);
   assert.match(summary, new RegExp(`local before: app@${base.slice(0, 7)}`));
   // Each column names its runs by date and short id; the base side is the one complete run on the base commit.
   const [baseRun] = ledger.runs.filter(entry => entry.worktrees?.[0].sha === base && !entry.partial && !entry.debug);
@@ -399,7 +428,7 @@ test('--summary merges the durable ledger into an AC x target matrix with Before
   await writeFile(join(dir, 'bdd', 'changed.spec.mjs'), '// changed\n');
   await run([ticket, '--target', 'dev', '--context', 'tenant=demo'], { workspace: root, parentEnv: env, invoke: status({}) });
   assert.match((await run([ticket, '--summary'], { workspace: root, parentEnv: env })).summary, /Warning: Proof inputs digest differs/);
-  await assert.rejects(run([ticket, '--summary', '--target', 'dev'], { workspace: root, parentEnv: env }), /takes only --workspace/);
+  await assert.rejects(run([ticket, '--summary', '--target', 'dev'], { workspace: root, parentEnv: env }), /--summary/);
 });
 
 test('--summary notes when Before and After runs were started on different UTC dates, without changing the choice', () => {
@@ -421,4 +450,97 @@ test('--summary notes when Before and After runs were started on different UTC d
   assert.match(apart.text, /\| AC1 — Claim \| Fail \| Pass \| Delivered \|/);
   assert.match(apart.comment, /^- Before and after runs were started on different UTC dates \(2026-11-19, 2026-11-20; up to 1\.0 hours apart\), so they may come from different sessions\.$/m);
   assert.equal(apart.text.match(/different UTC dates/g).length, 2, 'once in the console notes and once in the comment');
+});
+
+test('--summary distinguishes missing persona from genuine N/A', async t => {
+  const { root, dir, save } = await workspace(t);
+  const acs = [
+    ...ACS,
+    { id: 'AC5', claim: 'Writes on UAT', writes: true },
+    { id: 'AC6', claim: 'Driver writes on UAT', persona: 'driver', writes: true },
+  ];
+  await save({ acs });
+  await writeFile(join(dir, 'ledger.json'), JSON.stringify({
+    ticket,
+    runs: [
+      {
+        id: '11111111-1111-4111-8111-111111111111',
+        startedAt: '2026-11-20T10:00:00.000Z',
+        exitCode: 0,
+        mode: 'url',
+        target: 'dev',
+        persona: 'admin',
+        urls: { app: 'https://dev.example.test' },
+        digest: 'dddddddd',
+        partial: false,
+        debug: false,
+        results: { AC1: 'pass', AC2: 'na', AC3: 'na', AC4: 'na', AC5: 'na', AC6: 'na' },
+      },
+      {
+        id: '22222222-2222-4222-8222-222222222222',
+        startedAt: '2026-11-20T10:05:00.000Z',
+        exitCode: 0,
+        mode: 'url',
+        target: 'uat',
+        persona: 'admin',
+        urls: { app: 'https://uat.example.test' },
+        digest: 'dddddddd',
+        partial: false,
+        debug: false,
+        results: { AC1: 'pass', AC2: 'na', AC3: 'na', AC4: 'na', AC5: 'na', AC6: 'na' },
+      },
+    ],
+  }, null, 2));
+
+  const { exitCode, summary } = await run([ticket, '--summary'], { workspace: root, parentEnv: { PATH: process.env.PATH } });
+  assert.equal(exitCode, 0, summary);
+  assert.match(summary, /\| AC4 — Driver claim \| Not run \(driver\) \| Not run \(driver\) \|/);
+  assert.match(summary, /\| AC5 — Writes on UAT \| N\/A \| N\/A \|/);
+  assert.match(summary, /\| AC6 — Driver writes on UAT \| N\/A \| N\/A \|/);
+  assert.match(summary, /Warning:.*driver/i);
+});
+
+test('--summary handles more than two local commit sets and supports --before and --after overrides', async t => {
+  const { root, repo, dir } = await workspace(t);
+  const baseSha = git(repo, 'rev-parse', 'HEAD');
+  git(repo, 'commit', '-qm', 'feature-v1', '--allow-empty');
+  const v1Sha = git(repo, 'rev-parse', 'HEAD');
+  git(repo, 'commit', '-qm', 'feature-v2', '--allow-empty');
+  const v2Sha = git(repo, 'rev-parse', 'HEAD');
+
+  const mkRun = (id, startedAt, sha, ac1Status) => ({
+    id,
+    startedAt,
+    exitCode: ac1Status === 'pass' ? 0 : 1,
+    mode: 'worktree',
+    target: 'local',
+    persona: 'admin',
+    worktrees: [{ app: 'app', sha, dirty: false, repo: 'app' }],
+    digest: 'dddddddd',
+    partial: false,
+    debug: false,
+    results: { AC1: ac1Status, AC2: 'pass', AC3: 'pass', AC4: 'na' },
+  });
+  await writeFile(join(dir, 'ledger.json'), JSON.stringify({
+    ticket,
+    runs: [
+      mkRun('11111111-1111-4111-8111-111111111111', '2026-11-20T10:00:00.000Z', baseSha, 'fail'),
+      mkRun('22222222-2222-4222-8222-222222222222', '2026-11-20T10:10:00.000Z', v1Sha, 'pass'),
+      mkRun('33333333-3333-4333-8333-333333333333', '2026-11-20T10:20:00.000Z', v2Sha, 'pass'),
+    ],
+  }, null, 2));
+
+  const env = { PATH: process.env.PATH };
+  const auto = await run([ticket, '--summary'], { workspace: root, parentEnv: env });
+  assert.equal(auto.exitCode, 0, auto.summary);
+  assert.match(auto.summary, new RegExp(`- local before: app@${baseSha.slice(0, 7)}`));
+  assert.match(auto.summary, new RegExp(`- local after: app@${v2Sha.slice(0, 7)}`));
+  assert.match(auto.summary, /\| AC1 — Plain claim \| Fail \| Pass \| Delivered \|/);
+  assert.match(auto.summary, new RegExp(`Warning:.*${v1Sha.slice(0, 7)}`));
+
+  const explicit = await run([ticket, '--summary', '--before', v1Sha.slice(0, 7), '--after', v2Sha.slice(0, 7)], { workspace: root, parentEnv: env });
+  assert.equal(explicit.exitCode, 0, explicit.summary);
+  assert.match(explicit.summary, new RegExp(`- local before: app@${v1Sha.slice(0, 7)}`));
+  assert.match(explicit.summary, new RegExp(`- local after: app@${v2Sha.slice(0, 7)}`));
+  assert.match(explicit.summary, /\| AC1 — Plain claim \| Pass \| Pass \| Holds/);
 });

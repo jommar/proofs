@@ -5,8 +5,9 @@ const verbs = new Set(['get', 'head', 'options', 'post', 'put', 'patch', 'delete
 const template = /\{\{\s*([A-Za-z_][\w.]*)\s*\}\}/g;
 const responsePath = /^res\.(?:status|body(?:\.[A-Za-z0-9_$-]+|\[\d+\])*|headers\.[A-Za-z0-9_-]+)$/;
 const headerName = /^[!#$%&'*+\-.^_`|~0-9a-z]+$/;
-const forbiddenHeaders = /^(?:authorization|cookie|host|content-length|connection|transfer-encoding|upgrade|expect|trailer|te|keep-alive|proxy-.*)$/;
-const sensitiveCaptureHeaders = /^(?:set-cookie|authorization|cookie|proxy-authorization|www-authenticate)$/;
+const transportHeaders = /^(?:host|content-length|connection|transfer-encoding|upgrade|expect|trailer|te|keep-alive|proxy-.*)$/;
+const authHeaders = /^(?:authorization|cookie)$/;
+export const sensitiveCaptureHeaders = /^(?:set-cookie|authorization|cookie|proxy-authorization|www-authenticate)$/;
 const MAX_REGEX_LENGTH = 256;
 
 function parseAssertion({ name, value }) {
@@ -31,7 +32,7 @@ function parseAssertion({ name, value }) {
   return { name, operator, expected };
 }
 
-export function parseRequest(parse, source, expectAuthRejection = false) {
+export function parseRequest(parse, source, expectAuthRejection = false, { redact = false } = {}) {
   const bru = parse(source);
   if (Object.keys(bru).some(key => !allowedFields.has(key)) || Object.keys(bru.vars ?? {}).some(key => key !== 'res')) {
     throw new Error('Only declarative Bruno request blocks are supported');
@@ -49,7 +50,9 @@ export function parseRequest(parse, source, expectAuthRejection = false) {
   for (const { name, value, enabled } of bru.headers ?? []) {
     if (!enabled) continue;
     const key = name.toLowerCase();
-    if (!headerName.test(key) || forbiddenHeaders.test(key) || headers.has(key)) throw new Error('Unsupported request header');
+    if (!headerName.test(key) || transportHeaders.test(key) || (redact && authHeaders.test(key)) || headers.has(key)) {
+      throw new Error('Unsupported request header');
+    }
     headers.set(key, value);
   }
   const query = (bru.params ?? []).filter(({ enabled }) => enabled);
@@ -68,7 +71,7 @@ export function parseRequest(parse, source, expectAuthRejection = false) {
   if (captures.some(({ name, value, local }) => {
     if (local || !/^[A-Za-z][\w]*$/.test(name) || name.startsWith('PROOF_') || name === 'runId' || !responsePath.test(value)) return true;
     if (value.startsWith('res.body.') || value.startsWith('res.body[')) return false;
-    if (value.startsWith('res.headers.')) return sensitiveCaptureHeaders.test(value.slice(12).toLowerCase());
+    if (value.startsWith('res.headers.')) return redact ? sensitiveCaptureHeaders.test(value.slice(12).toLowerCase()) : false;
     return true;
   }) || new Set(captures.map(({ name }) => name)).size !== captures.length) {
     throw new Error('Unsupported response variable');
@@ -87,7 +90,9 @@ export function parseRequest(parse, source, expectAuthRejection = false) {
     sequence, method: method.toUpperCase(), originKey, path, headers, query, bodyType, body, assertions, captures,
     bodyStatus: needsBody ? exactStatus : undefined,
     bodyShape: needsObject ? 'object' : needsArray ? 'array' : undefined,
-    label: /^[A-Za-z][A-Za-z -]{0,79}$/.test(bru.meta.name) ? bru.meta.name : undefined,
+    label: redact
+      ? (/^[A-Za-z][A-Za-z -]{0,79}$/.test(bru.meta.name) ? bru.meta.name : undefined)
+      : (/^[\x20-\x7e]+$/.test(bru.meta.name) ? bru.meta.name : undefined),
   };
 }
 
@@ -141,24 +146,34 @@ export function responseValue(response, path) {
   return keys.reduce((value, key) => value != null && Object.hasOwn(value, key) ? value[key] : undefined, response);
 }
 
-export function check(response, { name, operator, expected }) {
-  const value = responseValue(response, name);
+export function evaluateAssertion(response, { name, operator, expected }) {
+  const actual = responseValue(response, name);
+  let ok = false;
   switch (operator) {
-    case 'isDefined': return value !== undefined;
-    case 'isUndefined': return value === undefined;
-    case 'isNull': return value === null;
-    case 'eq': return value !== undefined && value === expected;
-    case 'neq': return value !== undefined && value !== expected;
-    case 'gt': return typeof value === 'number' && typeof expected === 'number' && Number.isFinite(value) && Number.isFinite(expected) && value > expected;
-    case 'gte': return typeof value === 'number' && typeof expected === 'number' && Number.isFinite(value) && Number.isFinite(expected) && value >= expected;
-    case 'lt': return typeof value === 'number' && typeof expected === 'number' && Number.isFinite(value) && Number.isFinite(expected) && value < expected;
-    case 'lte': return typeof value === 'number' && typeof expected === 'number' && Number.isFinite(value) && Number.isFinite(expected) && value <= expected;
-    case 'length': return (Array.isArray(value) || typeof value === 'string') && value.length === expected;
+    case 'isDefined': ok = actual !== undefined; break;
+    case 'isUndefined': ok = actual === undefined; break;
+    case 'isNull': ok = actual === null; break;
+    case 'eq': ok = actual !== undefined && actual === expected; break;
+    case 'neq': ok = actual !== undefined && actual !== expected; break;
+    case 'gt': ok = typeof actual === 'number' && typeof expected === 'number' && Number.isFinite(actual) && Number.isFinite(expected) && actual > expected; break;
+    case 'gte': ok = typeof actual === 'number' && typeof expected === 'number' && Number.isFinite(actual) && Number.isFinite(expected) && actual >= expected; break;
+    case 'lt': ok = typeof actual === 'number' && typeof expected === 'number' && Number.isFinite(actual) && Number.isFinite(expected) && actual < expected; break;
+    case 'lte': ok = typeof actual === 'number' && typeof expected === 'number' && Number.isFinite(actual) && Number.isFinite(expected) && actual <= expected; break;
+    case 'length': ok = (Array.isArray(actual) || typeof actual === 'string') && actual.length === expected; break;
     case 'contains':
-      if (typeof value === 'string') return typeof expected === 'string' && value.includes(expected);
-      return Array.isArray(value) && value.includes(expected);
+      ok = typeof actual === 'string'
+        ? (typeof expected === 'string' && actual.includes(expected))
+        : (Array.isArray(actual) && actual.includes(expected));
+      break;
     case 'matches':
-      if (typeof value !== 'string' || typeof expected !== 'string' || !expected.length || expected.length > MAX_REGEX_LENGTH) return false;
-      try { return new RegExp(expected).test(value); } catch { return false; }
+      if (typeof actual === 'string' && typeof expected === 'string' && expected.length > 0 && expected.length <= MAX_REGEX_LENGTH) {
+        try { ok = new RegExp(expected).test(actual); } catch { ok = false; }
+      }
+      break;
   }
+  return { ok, name, operator, expected, actual };
+}
+
+export function check(response, assertion) {
+  return evaluateAssertion(response, assertion).ok;
 }

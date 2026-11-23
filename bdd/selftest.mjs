@@ -56,6 +56,71 @@ test('reporter detects an interrupted run even when another scenario for the sam
   });
 });
 
+test('reporter enforces safeFacts/safeReason and isolates errors under PROOF_REDACT=1, and preserves them by default', t => {
+  const prevRedact = process.env.PROOF_REDACT;
+  const prevPass = process.env.PROOF_PASSWORD;
+  process.env.PROOF_PASSWORD = 'fake-proof-secret';
+  t.after(() => {
+    if (prevRedact === undefined) delete process.env.PROOF_REDACT;
+    else process.env.PROOF_REDACT = prevRedact;
+    if (prevPass === undefined) delete process.env.PROOF_PASSWORD;
+    else process.env.PROOF_PASSWORD = prevPass;
+  });
+
+  const note = row => ({ type: 'proof-evidence', description: JSON.stringify(row) });
+
+  delete process.env.PROOF_REDACT;
+  const unredacted = new EvidenceReporter();
+  unredacted.onTestEnd({ id: '1', tags: ['@AC1'] }, {
+    status: 'passed',
+    annotations: [note({ status: 'pass', observed: { body: 'fake-private-body', token: 'fake-proof-secret' } })],
+  });
+  unredacted.onTestEnd({ id: '2', tags: ['@AC2'] }, {
+    status: 'skipped',
+    annotations: [note({ status: 'blocked', observed: { reason: 'Freeform block with fake-proof-secret' } })],
+  });
+  unredacted.onTestEnd({ id: '3', tags: ['@AC3'] }, {
+    status: 'failed',
+    annotations: [note({ status: 'fail', observed: { matching: 0 } })],
+    errors: [{ message: 'Expected banner text not found' }],
+  });
+  unredacted.onTestEnd({ id: '4', tags: ['@AC4'] }, {
+    status: 'failed',
+    annotations: [],
+    errors: [{ message: 'Locator #submit timed out' }],
+  });
+  assert.equal(unredacted.rows[0].status, 'pass');
+  assert.match(JSON.stringify(unredacted.rows[0].observed), /fake-private-body/);
+  assert.match(JSON.stringify(unredacted.rows[0].observed), /fake-proof-secret/);
+  assert.equal(unredacted.rows[1].status, 'blocked');
+  assert.match(JSON.stringify(unredacted.rows[1].observed), /Freeform block with fake-proof-secret/);
+  assert.equal(unredacted.rows[2].status, 'fail');
+  assert.match(JSON.stringify(unredacted.rows[2].observed), /Expected banner text not found/);
+  assert.equal(unredacted.rows[3].status, 'blocked');
+  assert.match(JSON.stringify(unredacted.rows[3].observed), /Locator #submit timed out/);
+
+  process.env.PROOF_REDACT = '1';
+  const redacted = new EvidenceReporter();
+  redacted.onTestEnd({ id: '1', tags: ['@AC1'] }, {
+    status: 'passed',
+    annotations: [note({ status: 'pass', observed: { body: 'fake-private-body', token: 'fake-proof-secret' } })],
+  });
+  redacted.onTestEnd({ id: '2', tags: ['@AC2'] }, {
+    status: 'skipped',
+    annotations: [note({ status: 'blocked', observed: { reason: 'Freeform block with fake-proof-secret' } })],
+  });
+  redacted.onTestEnd({ id: '3', tags: ['@AC3'] }, {
+    status: 'failed',
+    annotations: [note({ status: 'fail', observed: { matching: 0 } })],
+    errors: [{ message: 'Expected banner text not found' }],
+  });
+  assert.deepEqual(redacted.rows, [
+    { ac: 'AC1', status: 'blocked', observed: { reason: 'no_explicit_check' } },
+    { ac: 'AC2', status: 'blocked', observed: { reason: 'unmet_prerequisite' } },
+    { ac: 'AC3', status: 'fail', observed: { matching: 0 } },
+  ]);
+});
+
 async function serve(t, server) {
   await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
   t.after(() => server.close());
@@ -191,6 +256,10 @@ test('A normal download abort is harmless', { tag: '@AC14' }, async ({ page, pro
   proof.check(expectedAbort, { expectedAbort });
 });
 
+test('Freeform block reason with credential', { tag: '@AC16' }, ({ proof }) => {
+  proof.block('freeform reason with ' + process.env.PROOF_PASSWORD);
+});
+
 test('Plain-HTTP loopback proof.fetch reaches an allowed origin @AC15', async ({ proof }) => {
   const response = await proof.fetch(process.env.PROOF_HTTP_URL + '/http-ping');
   const body = await response.json();
@@ -198,9 +267,9 @@ test('Plain-HTTP loopback proof.fetch reaches an allowed origin @AC15', async ({
 });
 `);
 
-  async function run(side, storefront = origin) {
+  async function run(side, storefront = origin, { redact = true, acs } = {}) {
     const resultPath = join(scratch, `${side}.ndjson`);
-    const child = await exec(process.execPath, [runner, ticket], { env: {
+    const childEnv = {
       ...process.env,
       PROOF_RUN_DIR: scratch,
       PROOF_RESULTS: resultPath,
@@ -216,13 +285,21 @@ test('Plain-HTTP loopback proof.fetch reaches an allowed origin @AC15', async ({
       PROOF_DEAD_HTTPS_URL: `https://127.0.0.2:${httpPort}`,
       PROOF_API_HEADERS: JSON.stringify({ PROOF_IDENTITY2_URL: { authorization: 'fake-api-only' } }),
       PROOF_PASSWORD: 'fake-proof-secret',
-    } }).catch(error => error);
+      ...(acs ? { PROOF_ACS: acs } : {}),
+    };
+    if (redact) childEnv.PROOF_REDACT = '1';
+    else delete childEnv.PROOF_REDACT;
+    const child = await exec(process.execPath, [runner, ticket], { env: childEnv }).catch(error => error);
     const raw = await readFile(resultPath, 'utf8');
-    assert.doesNotMatch(raw + child.stdout + child.stderr, /fake-proof-secret|fake-private-(body|session)|synthetic-zone|fake-api-only/);
+    if (redact) {
+      assert.doesNotMatch(raw + child.stdout + child.stderr, /fake-proof-secret|fake-private-(body|session)|synthetic-zone|fake-api-only/);
+    }
     assert.equal(child.code, undefined);
     const rows = raw.trim().split('\n').map(JSON.parse);
-    const parsed = await readEvidence(resultPath, new Set(rows.map(({ ac }) => ac)), ['fake-proof-secret']);
-    assert.deepEqual(parsed.map(({ ac, status }) => ({ ac, status })), rows.map(({ ac, status }) => ({ ac, status })));
+    if (redact) {
+      const parsed = await readEvidence(resultPath, new Set(rows.map(({ ac }) => ac)), ['fake-proof-secret'], { redact: true });
+      assert.deepEqual(parsed.map(({ ac, status }) => ({ ac, status })), rows.map(({ ac, status }) => ({ ac, status })));
+    }
     return rows;
   }
 
@@ -241,6 +318,7 @@ test('Plain-HTTP loopback proof.fetch reaches an allowed origin @AC15', async ({
     { ac: 'AC12', status: 'pass', observed: { appError: true } },
     { ac: 'AC13', status: 'pass', observed: { appError: true } },
     { ac: 'AC14', status: 'pass', observed: { expectedAbort: true } },
+    { ac: 'AC16', status: 'blocked', observed: { reason: 'unmet_prerequisite' } },
     { ac: 'AC15', status: 'pass', observed: { ok: true } },
   ];
   const [base, head, refused] = await Promise.all([
@@ -253,12 +331,23 @@ test('Plain-HTTP loopback proof.fetch reaches an allowed origin @AC15', async ({
   assert.deepEqual((await readdir(scratch)).sort(), ['after.ndjson', 'before.ndjson', 'remote.ndjson']);
   assert.deepEqual(await readdir(ticket), ['proof.spec.mjs']);
 
-  // PROOF_ACS runs only selected ACs and PROOF_DIAGNOSTICS_DIR records failure details outside the NDJSON evidence.
+  // Default unredacted mode preserves string facts, freeform/credential block reasons, and Playwright error details in NDJSON.
+  const unredactedRows = await run('unredacted', origin, { redact: false, acs: 'AC3,AC7,AC16' });
+  const byAc = Object.fromEntries(unredactedRows.map(row => [row.ac, row]));
+  assert.equal(byAc.AC3.status, 'fail');
+  assert.match(JSON.stringify(byAc.AC3.observed), /Proof condition did not hold/);
+  assert.equal(byAc.AC7.status, 'pass');
+  assert.match(JSON.stringify(byAc.AC7.observed), /fake-private-body/);
+  assert.equal(byAc.AC16.status, 'blocked');
+  assert.match(JSON.stringify(byAc.AC16.observed), /freeform reason with fake-proof-secret/);
+
+  // PROOF_ACS runs only selected ACs and PROOF_DIAGNOSTICS_DIR records failure details outside the NDJSON evidence under PROOF_REDACT=1.
   const diagDir = join(scratch, 'diag');
   await mkdir(diagDir, { recursive: true, mode: 0o700 });
   const filteredPath = join(scratch, 'filtered.ndjson');
   await exec(process.execPath, [runner, ticket], { env: {
     ...process.env,
+    PROOF_REDACT: '1',
     PROOF_RUN_DIR: scratch,
     PROOF_RESULTS: filteredPath,
     PROOF_DIAGNOSTICS_DIR: diagDir,

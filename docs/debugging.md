@@ -8,7 +8,7 @@ Use this workflow to separate environment problems from real AC failures and ite
    ```bash
    node proofs/run.mjs TEAM-42 --target local --worktree app=.worktrees/app-feature --plan
    ```
-   Starts nothing and writes no files. Lists every `Problem:` and `Warning:` in one pass (missing login env vars, required `null` profile fields, source qualification, dirty checkouts, missing `link` targets, and which runtime is selected). Fix every `Problem:` before running.
+   Starts nothing and writes no files. Lists every `Problem:` and `Warning:` in one pass (missing login env vars, required `null` profile fields, source qualification, dirty checkouts, missing `link` targets, static validation of `bdd/` specs and `api/` `proof.json`/`.bru` files, uncovered applicable AC warnings, and which runtime is selected). Fix every `Problem:` before running.
 
 2. **Readiness check (`--check`):**
    ```bash
@@ -41,9 +41,11 @@ Local dev tools are allowed during testing and authoring so setup and iteration 
 
 Keep one boundary: dev tools may speed up setup, startup, and inspection, but must never mock out or bypass the actual behavior claimed by the AC.
 
-## Reading private diagnostics
+## Reading diagnostics (unredacted default vs `--redact`)
 
-`report.md` is intentionally redacted (only typed facts, static reason codes, and `proofSafe` startup messages). Raw failure details live in `<run-dir>/diagnostics/` (`0o600` permissions, inside `.proofs-out/<ID>/<run-id>/diagnostics/`):
+By default, `report.md`, adapter NDJSON, errors, and `dashboard.html` run **unredacted** for local debugging: assertion failures show actual-versus-expected values, Playwright errors appear directly in `report.md`, non-empty `diagnostics/` logs are retained on all runs, and `dashboard.html` embeds text diagnostic files (skipping binary extensions such as `.png`, `.zip`, `.webm`). Pass `--redact` (propagated as `PROOF_REDACT=1` to adapters) when you need the strict redacted counterpart (`proofSafe`-only startup messages, typed facts, scrubbed secrets, masked commands, and no embedded diagnostics in `dashboard.html`).
+
+Raw failure details live in `<run-dir>/diagnostics/` (`0o600` permissions, inside `.proofs-out/<ID>/<run-id>/diagnostics/`):
 
 | File | What it contains |
 | --- | --- |
@@ -52,10 +54,10 @@ Keep one boundary: dev tools may speed up setup, startup, and inspection, but mu
 | `bdd/bdd-failures.json` | Detailed Playwright assertion failures and stack traces. |
 | `bdd/stdio.log` | Raw stdout/stderr from the `bdd` adapter process. |
 | `bdd/playwright/` | Playwright failure traces and screenshots (captured on browser failure **only when `--debug` is set**). |
-| `api/api.log` | Raw Bruno execution log for the `api` adapter. |
+| `api/api.log` | Bruno execution log: `[folder/file] status:` lines with assertion actual-versus-expected details, `bodyStatus`/`bodyShape` mismatches, body snippets, and prerequisite capture failures; with `--debug` (`PROOF_DEBUG=1`), also logs status, content-type, headers, and response body snippets on passing requests. |
 | `api/stdio.log` | Raw stdout/stderr from the `api` adapter process. |
 
-Diagnostics are retained automatically on any failing or blocked run (including a failed `--check`), and on passing runs when `--debug` is passed. Playwright traces and screenshots require `--debug`.
+Under the unredacted default, non-empty log diagnostics are retained on every run; under `--redact`, they are retained on failing or blocked runs (including a failed `--check`) and on passing runs when `--debug` is set. Playwright traces/screenshots and passing `api.log` entries always require `--debug`.
 
 ## Understanding AC statuses
 
@@ -71,6 +73,7 @@ Diagnostics are retained automatically on any failing or blocked run (including 
 ## Common issues
 
 - **Digest mismatch in `--summary`:** `Proof inputs digest` hashes the check files, `manifest.json` ACs, CSVs, and the active adapters (`--only` changes it). If you edit a check between a base run and a feature run, rerun both so the digests match.
+- **`--summary` with more than two local commit sets or missing personas:** When `ledger.json` holds more than two local commit sets, `--summary` compares the oldest ancestor to the newest and warns about omitted sets; pass `--before <sha>` and/or `--after <sha>` to select specific commit sets explicitly. If an AC's required persona never ran on a target, `--summary` renders `Not run (<persona>)` with a warning instead of `N/A`.
 - **Uncommitted changes not showing up in `--worktree`:** Local runs export committed `HEAD` only (`git archive`). Commit your changes in the worktree (or use `--url` against a dev server) before rerunning.
 - **Run stuck as `interrupted` on `.proofs-out/dashboard.html`:** The runner process was killed or stopped sending heartbeats for over a minute. No manual cleanup is needed; the next run updates `runs.json` and rebuilds the dashboard automatically, and stale `.runs.lock` directories are recovered automatically.
 - **Cleaning up old `.proofs-out/` folders:** `runs.json` drops index entries older than 30 days, and `prune.mjs` removes any unindexed run folder older than 24 hours. Preview with `node proofs/prune.mjs --out .proofs-out` (omit `--out` only if your `.proofs-out/` lives inside `proofs/`) and delete with `--yes`. `.proofs/<ID>/ledger.json` is never pruned.

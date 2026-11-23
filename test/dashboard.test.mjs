@@ -88,7 +88,7 @@ test('parseReportMarkdown extracts digest, duration fallback, filtered ACs, esca
   assert.deepEqual(parsed.issues, ['Failed during sandbox startup: app: start failed.']);
 });
 
-test('writeDashboard enforces 0o600, redacts context values, blocks traversal/symlinks/hardlinks/prototype keys, and emits valid CSP + JS', async t => {
+test('writeDashboard enforces 0o600, blocks traversal/symlinks/hardlinks/prototype keys, embeds unredacted details by default, and redacts under redact: true', async t => {
   const out = await privateTmpDir(t, 'proof-dash-sec-');
   const outsideSecret = join(out, '..', `proof-outside-${process.pid}.txt`);
   await writeFile(outsideSecret, 'OUTSIDE_SECRET_DO_NOT_READ', { mode: 0o600 });
@@ -179,11 +179,41 @@ test('writeDashboard enforces 0o600, redacts context values, blocks traversal/sy
     '../escape': { [runA]: { startedAt: '2026-11-20T02:00:00.000Z', exitCode: 0, type: 'url', urls: {} } },
   }, null, 2), { mode: 0o600 });
 
-  const res = await writeDashboard(out);
+  // Default: unredacted dashboard preserves paths, URLs, context values, and embeds diagnostics while still blocking traversal/symlinks/XSS.
+  const unredactedRes = await writeDashboard(out);
+  assert.equal(unredactedRes.ticketCount, 3);
+  assert.equal(unredactedRes.runCount, 5);
+  assert.equal((await stat(unredactedRes.path)).mode & 0o777, 0o600);
+  assert.equal(({}).runCount, undefined, 'Object.prototype must never be polluted');
+
+  const unredactedHtml = await readFile(unredactedRes.path, 'utf8');
+  assert.match(unredactedHtml, /DIAG_SECRET_TOKEN_99999/);
+  assert.match(unredactedHtml, /STACK_TRACE_SECRET_88888/);
+  assert.match(unredactedHtml, /SECRET_TENANT_SLUG_77777/);
+  assert.match(unredactedHtml, /\/home\/secretuser\/private\/custom-runtime\.mjs/);
+  assert.doesNotMatch(unredactedHtml, /OUTSIDE_SECRET_DO_NOT_READ/);
+  assert.doesNotMatch(unredactedHtml, /SYMLINK_DIR_LEAK/);
+  assert.doesNotMatch(unredactedHtml, /<\/script><img/);
+  assert.match(unredactedHtml, /<meta name="referrer" content="no-referrer"/);
+
+  const unredactedClientJs = extractClientScript(unredactedHtml);
+  new vm.Script(unredactedClientJs);
+  const unredactedHash = createHash('sha256').update(unredactedClientJs, 'utf8').digest('base64');
+  assert.ok(unredactedHtml.includes(`script-src 'sha256-${unredactedHash}'`), 'CSP sha256 hash must match inline script');
+
+  const unredactedData = extractEmbeddedJson(unredactedHtml);
+  const unredactedA = unredactedData.runs.find(r => r.id === runA);
+  const unredactedB = unredactedData.runs.find(r => r.id === runB);
+  assert.equal(unredactedA.runtime, '/home/secretuser/private/custom-runtime.mjs');
+  assert.ok(JSON.stringify(unredactedA.context ?? {}).includes('SECRET_TENANT_SLUG_77777'), 'unredacted dashboard keeps context values');
+  assert.equal(unredactedB.urls.PROOF_APP_URL, 'https://example.test/ignored-path');
+  assert.ok(JSON.stringify(unredactedA.diagnostics ?? {}).includes('DIAG_SECRET_TOKEN_99999'), 'unredacted dashboard embeds diagnostics');
+
+  // Redacted: strips paths, context values, URL paths, and diagnostics.
+  const res = await writeDashboard(out, { redact: true });
   assert.equal(res.ticketCount, 3);
   assert.equal(res.runCount, 5);
   assert.equal((await stat(res.path)).mode & 0o777, 0o600);
-  assert.equal(({}).runCount, undefined, 'Object.prototype must never be polluted');
 
   const html = await readFile(res.path, 'utf8');
   assert.doesNotMatch(html, /DIAG_SECRET_TOKEN_99999/);
@@ -207,6 +237,7 @@ test('writeDashboard enforces 0o600, redacts context values, blocks traversal/sy
   const loadedC = data.runs.find(r => r.id === runC);
   const loadedSym = data.runs.find(r => r.id === runSym);
   assert.equal(loadedA.hasDiagnostics, true);
+  assert.equal(loadedA.diagnostics, undefined);
   assert.equal(loadedA.runtime, 'custom-runtime.mjs');
   assert.deepEqual(loadedA.contextKeys, ['tenant']);
   assert.deepEqual(loadedA.adapters, ['bdd']);
@@ -288,10 +319,12 @@ test('run.mjs auto-generates dashboard.html and dashboard.mjs CLI handles valid 
   assert.equal(data.runs[0].ticket, ticket);
   assert.equal(data.runs[0].counts.pass, 1);
 
-  // CLI happy path.
+  // CLI happy path (default unredacted and --redact).
   const { stdout } = await execFileAsync(process.execPath, [dashboardCli, '--out', outDir]);
   assert.match(stdout, /Dashboard: .*dashboard\.html \(1 ticket\(s\), 1 run\(s\)\)/);
   assert.match(stdout, /Open: file:\/\//);
+  const { stdout: redactedStdout } = await execFileAsync(process.execPath, [dashboardCli, '--out', outDir, '--redact']);
+  assert.match(redactedStdout, /Dashboard: .*dashboard\.html \(1 ticket\(s\), 1 run\(s\)\)/);
 
   // CLI bad argument forms must exit 2.
   for (const badArgs of [['--out'], ['--out', outDir, '--out', outDir], ['--out', outDir, '--out'], ['--out', '--help'], ['--bogus']]) {
@@ -421,7 +454,14 @@ test('collectDashboardData resolves Base vs Feature via Git ancestry regardless 
   assert.equal(featRun.worktrees.find(w => w.app === 'shared').branch, undefined, 'unsafe branch names must be dropped');
   assert.equal(baseRun.worktrees.find(w => w.app === 'api').branch, 'main');
 
-  // Ensure the local repo path used for git ancestry never leaks into rendered HTML.
-  const html = renderDashboardHtml(data);
-  assert.doesNotMatch(html, new RegExp(repoDir.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')));
+  // Unredacted default keeps local worktree paths; redact: true strips them from rendered HTML.
+  const unredactedHtml = renderDashboardHtml(data);
+  assert.match(unredactedHtml, new RegExp(repoDir.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')));
+  const redactedData = await collectDashboardData(out, {
+    redact: true,
+    isAncestor: (_repo, ancestor, commit) => ancestor === baseSha && commit === featSha,
+    resolveBranch: (_repo, sha) => (sha === featSha ? 'feat/anc-1' : null),
+  });
+  const redactedHtml = renderDashboardHtml(redactedData);
+  assert.doesNotMatch(redactedHtml, new RegExp(repoDir.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')));
 });

@@ -6,51 +6,13 @@ import { dirname, isAbsolute, join, relative, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { localOrigin, proofContextKey, proofUrlKey } from '../lib/origins.mjs';
 import { loopbackProxy } from './loopback.mjs';
-import { acTag, blockRow } from './reporter.mjs';
+import { blockRow } from './reporter.mjs';
+import { taggedCriteria } from './tags.mjs';
 
 const directory = dirname(fileURLToPath(import.meta.url));
-const specFile = /\.spec\.(?:[cm]?js|[cm]?ts)$/;
-const acTagGlobal = /@AC[1-9]\d*(?!\d)/g;
+const MAX_STDERR_CHARS = 4096;
 
-function stripComments(source) {
-  return source.replace(/\/\*[\s\S]*?\*\/|(^|[^:\\])\/\/.*$/gm, '$1');
-}
-
-function parsedTags(source) {
-  const clean = stripComments(source);
-  const tags = [];
-  // Match Playwright { tag: '@AC1' } or { tag: ['@AC1', '@AC2'] } options.
-  for (const match of clean.matchAll(/\btag\s*:\s*(?:(['"`])(@AC[1-9]\d*)\1|\[([^\]]*)\])/g)) {
-    if (match[2]) {
-      tags.push(match[2]);
-    } else if (match[3]) {
-      for (const item of match[3].matchAll(/(['"`])(@AC[1-9]\d*)\1/g)) tags.push(item[2]);
-    }
-  }
-  // Match Playwright inline tags inside test(...) or test.describe(...) titles.
-  for (const match of clean.matchAll(/\btest(?:\.(?:describe|only|skip|fixme|fail))*\(\s*(['"`])([^'"`]*)\1/g)) {
-    for (const token of match[2].match(acTagGlobal) ?? []) tags.push(token);
-  }
-  return tags;
-}
-
-async function taggedCriteria(dir) {
-  const found = new Set();
-  async function walk(path) {
-    for (const entry of await readdir(path, { withFileTypes: true })) {
-      const source = join(path, entry.name);
-      if (entry.isDirectory()) await walk(source);
-      if (!entry.isFile() || !specFile.test(entry.name)) continue;
-      for (const tag of parsedTags(await readFile(source, 'utf8'))) {
-        if (acTag.test(tag)) found.add(tag.slice(1));
-      }
-    }
-  }
-  await walk(dir);
-  return found;
-}
-
-async function cli(bin, args, cwd, env, logPath) {
+async function cli(bin, args, cwd, env, logPath, { redact = false } = {}) {
   let log;
   if (logPath) {
     log = createWriteStream(logPath, { mode: 0o600, flags: 'a' });
@@ -58,12 +20,21 @@ async function cli(bin, args, cwd, env, logPath) {
   }
   try {
     return await new Promise(resolve => {
-      // Framework errors can contain selectors, credentials or response data, so write only to private local diagnostics.
       const child = spawn(process.execPath, [join(directory, 'node_modules', '.bin', bin), ...args], {
-        cwd, env, stdio: log ? ['ignore', log, log] : 'ignore',
+        cwd,
+        env,
+        stdio: redact ? (log ? ['ignore', log, log] : 'ignore') : ['ignore', 'pipe', 'pipe'],
       });
-      child.once('error', () => resolve(1));
-      child.once('exit', code => resolve(code ?? 1));
+      let stderr = '';
+      if (!redact) {
+        child.stdout?.on('data', chunk => { if (log) log.write(chunk); });
+        child.stderr?.on('data', chunk => {
+          if (log) log.write(chunk);
+          if (stderr.length < MAX_STDERR_CHARS) stderr += chunk.toString('utf8').slice(0, MAX_STDERR_CHARS - stderr.length);
+        });
+      }
+      child.once('error', error => resolve({ code: 1, error: redact ? null : (error?.message ?? String(error)), stderr }));
+      child.once('exit', code => resolve({ code: code ?? 1, error: null, stderr }));
     });
   } finally {
     if (log) await new Promise(resolve => log.end(resolve));
@@ -89,6 +60,7 @@ async function main() {
     }
   }
   const debug = process.env.PROOF_DEBUG === '1' && Boolean(diagDir);
+  const redact = process.env.PROOF_REDACT === '1';
   const allAcs = await taggedCriteria(ticket);
   if (!allAcs.size) throw new Error('No tagged acceptance criteria');
   const selectedAcs = process.env.PROOF_ACS ? new Set(process.env.PROOF_ACS.split(',').filter(Boolean)) : null;
@@ -104,6 +76,8 @@ async function main() {
   }
 
   let scratch, proxy, reason = 'invalid_runtime_origin';
+  let failureError = null;
+  let childStderr = '';
   const rows = [];
   try {
     const origins = Object.fromEntries(Object.entries(process.env)
@@ -129,6 +103,7 @@ async function main() {
       PROOF_BDD_EVIDENCE: join(scratch, 'evidence.json'),
       ...(diagDir ? { PROOF_DIAGNOSTICS_DIR: diagDir } : {}),
       ...(debug ? { PROOF_DEBUG: '1' } : {}),
+      ...(redact ? { PROOF_REDACT: '1' } : {}),
     });
     // Test configuration never lives in an authoring directory.
     const grepPattern = `@(?:${[...acs].join('|')})(?!\\d)`;
@@ -154,7 +129,16 @@ async function main() {
       });
     `, { mode: 0o600 });
     reason = 'bdd_execution_failed';
-    const code = await cli('playwright', ['test'], scratch, env, diagDir ? join(diagDir, 'playwright.log') : undefined);
+    const cliResult = await cli('playwright', ['test'], scratch, env, diagDir ? join(diagDir, 'playwright.log') : undefined, { redact });
+    const code = cliResult.code;
+    if (!redact) {
+      if (cliResult.error) failureError = cliResult.error;
+      if (cliResult.stderr) childStderr = cliResult.stderr.trim();
+      if (code !== 0 && childStderr) {
+        failureError = [failureError, childStderr].filter(Boolean).join('\n');
+        childStderr = '';
+      }
+    }
     reason = code === 0 ? 'scenario_not_run' : 'bdd_execution_failed';
     if (debug) {
       const pwResults = join(scratch, 'test-results');
@@ -168,8 +152,11 @@ async function main() {
       const invalidate = !complete && row.status === 'pass' && (evidence.status !== 'timedout' || incompleteAcs.has(row.ac));
       rows.push(invalidate ? { ac: row.ac, ...blockRow('bdd_execution_incomplete') } : row);
     }
-  } catch {
-    // Never write a child error message; append a safe stage code below.
+  } catch (error) {
+    if (!redact) {
+      const detail = [failureError, error?.message || String(error), childStderr].filter(Boolean);
+      failureError = detail.join('\n') || null;
+    }
   } finally {
     proxy?.close();
     if (scratch) await rm(scratch, { recursive: true, force: true });
@@ -177,7 +164,10 @@ async function main() {
 
   const reported = new Set(rows.map(({ ac }) => ac));
   for (const ac of acs) {
-    if (!reported.has(ac)) rows.push({ ac, status: 'blocked', observed: { reason } });
+    if (!reported.has(ac)) {
+      const observed = !redact && failureError ? { reason, error: failureError } : { reason };
+      rows.push({ ac, status: 'blocked', observed });
+    }
   }
   const output = await open(results, constants.O_WRONLY | constants.O_CREAT | constants.O_NOFOLLOW | constants.O_NONBLOCK, 0o600);
   try {
@@ -189,7 +179,11 @@ async function main() {
   finally { await output.close(); }
 }
 
-main().catch(() => {
-  console.error('BDD proof adapter could not publish evidence; check invocation, ticket tags and result path.');
+main().catch(error => {
+  if (process.env.PROOF_REDACT === '1') {
+    console.error('BDD proof adapter could not publish evidence; check invocation, ticket tags and result path.');
+  } else {
+    console.error(error?.stack || error?.message || String(error));
+  }
   process.exitCode = 1;
 });

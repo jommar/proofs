@@ -21,10 +21,13 @@ import { readProofInputs, stageProofInputs, unlockProofInputs } from './lib/snap
 const CREDENTIAL_KEYS = ['PROOF_USERNAME', 'PROOF_PASSWORD'];
 const ADAPTER_TIMEOUT_MS = 5 * 60_000;
 
-// Only errors a runtime marks proofSafe (names and exit codes, never command text or output) are shown.
-function runIssue(stage, signal, error) {
+function runIssue(stage, signal, error, { redact = false } = {}) {
   if (signal.aborted) return 'Run canceled.';
-  return `Failed during ${stage}${error?.proofSafe ? `: ${error.message}` : ''}.`;
+  if (redact) return `Failed during ${stage}${error?.proofSafe ? `: ${error.message}` : ''}.`;
+  const detail = error instanceof AggregateError && error.errors?.length
+    ? [error.message, ...error.errors.map(e => e?.message).filter(Boolean)].filter(Boolean).join('; ')
+    : (error?.message || '');
+  return `Failed during ${stage}${detail ? `: ${detail}` : ''}.`;
 }
 
 // Any HTTP answer proves the host is reachable (the status is returned, 0 when nothing answered); TLS is
@@ -114,7 +117,7 @@ function parseApiHeaders(raw, origins, credentials) {
   })));
 }
 
-async function adapterEnv(sandbox, { ticket, target, persona, profile, secrets = [] }, side, dir, sandboxDir, parentEnv) {
+async function adapterEnv(sandbox, { ticket, target, persona, profile, secrets = [], context = {} }, side, dir, sandboxDir, parentEnv) {
   const env = Object.fromEntries(['PATH', 'LANG', 'LC_ALL'].filter(key => parentEnv[key] !== undefined).map(key => [key, parentEnv[key]]));
   if (!record(sandbox.env)) throw new Error('Sandbox environment is required.');
   const origins = new Set();
@@ -125,6 +128,11 @@ async function adapterEnv(sandbox, { ticket, target, persona, profile, secrets =
     } else if (proofContextKey.test(key) && !key.endsWith('_URL')) {
       if (typeof value !== 'string' || !/^[\x20-\x7e]{1,256}$/.test(value) || !value.trim()) throw new Error('Invalid runtime context.');
       env[key] = value;
+    }
+  }
+  if (!target && context) {
+    for (const [key, value] of Object.entries(context)) {
+      env[`PROOF_CONTEXT_${key.toUpperCase()}`] = value;
     }
   }
   if (!origins.size) throw new Error('At least one sandbox origin is required.');
@@ -269,7 +277,7 @@ async function runSide({ side, dir, input, id, dataset, startSandbox, invoke, ad
     signal.throwIfAborted();
     sandbox = await startSandbox({
       id: `proof-${id}-${side}`, dir: sandboxDir, workspace: input.workspace, dataset,
-      commits: structuredClone(input.commits[side]), options: structuredClone(input.runtimeOptions), env: input.env, signal,
+      commits: structuredClone(input.commits[side]), options: structuredClone(input.runtimeOptions), env: input.env, signal, redact: input.redact,
     });
     if (typeof sandbox?.close !== 'function') throw new Error('Sandbox close is required.');
     stage = 'sandbox environment validation';
@@ -309,17 +317,18 @@ async function runSide({ side, dir, input, id, dataset, startSandbox, invoke, ad
         PROOF_RESULTS: join(checksDir, `${adapter.name}.ndjson`),
         PROOF_DIAGNOSTICS_DIR: adapterDiag,
         ...(input.debug ? { PROOF_DEBUG: '1' } : {}),
+        ...(input.redact ? { PROOF_REDACT: '1' } : {}),
         ...(input.runAcs ? { PROOF_ACS: input.runAcs.join(',') } : {}),
       };
       const deadline = AbortSignal.timeout(adapterTimeoutMs);
       let code;
-      let invocationFailed = false;
+      let invocationError;
       try {
         const ticketDir = join(checksDir, 'proofs', adapter.name, input.ticket);
         code = await invoke({ ...adapter, ticketDir, cwd: checksDir, env, logPath: join(adapterDiag, 'stdio.log'), signal: AbortSignal.any([signal, deadline]) });
         outcome.invoked = true;
-      } catch {
-        invocationFailed = true;
+      } catch (err) {
+        invocationError = err ?? new Error('Adapter execution failed');
       }
       outcome.timings.adapters[adapter.name] = Date.now() - adapterStart;
       signal.throwIfAborted();
@@ -327,15 +336,17 @@ async function runSide({ side, dir, input, id, dataset, startSandbox, invoke, ad
         outcome.issues.push(`${adapter.name} adapter timed out after ${adapterTimeoutMs / 1000} seconds; partial evidence discarded.`);
         continue;
       }
-      if (invocationFailed) {
-        outcome.issues.push(`${adapter.name} adapter could not execute.`);
+      if (invocationError) {
+        const detail = !input.redact && invocationError?.message ? `: ${invocationError.message}` : '';
+        outcome.issues.push(`${adapter.name} adapter could not execute${detail}.`);
         continue;
       }
       let rows;
       try {
-        rows = await readEvidence(env.PROOF_RESULTS, ids, credentials, { allowEmpty: Boolean(input.runAcs) });
-      } catch {
-        outcome.issues.push(`${adapter.name} adapter did not produce valid evidence.`);
+        rows = await readEvidence(env.PROOF_RESULTS, ids, credentials, { allowEmpty: Boolean(input.runAcs), redact: input.redact });
+      } catch (err) {
+        const detail = !input.redact && err?.message ? `: ${err.message}` : '';
+        outcome.issues.push(`${adapter.name} adapter did not produce valid evidence${detail}.`);
         continue;
       }
       if (code !== 0) {
@@ -352,19 +363,21 @@ async function runSide({ side, dir, input, id, dataset, startSandbox, invoke, ad
     signal.throwIfAborted();
   } catch (error) {
     if (outcome.timings.startupMs === undefined) outcome.timings.startupMs = Date.now() - startupStart;
-    outcome.issues.push(runIssue(stage, signal, error));
+    outcome.issues.push(runIssue(stage, signal, error, { redact: input.redact }));
     // Runtime reports startup plus failed rollback as an AggregateError.
     if ((sandbox && typeof sandbox.close !== 'function') || (!sandbox && error instanceof AggregateError)) outcome.retainSandbox = true;
   } finally {
+    let closeError;
     if (typeof sandbox?.close === 'function') {
       await onPhase?.('teardown');
       const teardownStart = Date.now();
-      try { await sandbox.close(); } catch { outcome.retainSandbox = true; }
+      try { await sandbox.close(); } catch (err) { outcome.retainSandbox = true; closeError = err; }
       outcome.timings.teardownMs = Date.now() - teardownStart;
     }
     if (signal.aborted && !outcome.issues.includes('Run canceled.')) outcome.issues.push('Run canceled.');
     if (outcome.retainSandbox) {
-      outcome.issues.push(`Sandbox cleanup incomplete; check runtime ID proof-${id}-${side} and private setup at .private/${side}/sandbox.`);
+      const detail = !input.redact && closeError?.message ? ` (${closeError.message})` : '';
+      outcome.issues.push(`Sandbox cleanup incomplete${detail}; check runtime ID proof-${id}-${side} and private setup at .private/${side}/sandbox.`);
     }
   }
   return outcome;
@@ -409,7 +422,7 @@ async function runServe(input, id, scratch, { parentEnv, signal, captureDataset,
     stage = 'sandbox startup';
     sandbox = await runtime.startSandbox({
       id: `proof-${id}-run`, dir: sandboxDir, workspace: input.workspace, dataset,
-      commits: structuredClone(input.commits.run), options: structuredClone(input.runtimeOptions), env: input.env, signal,
+      commits: structuredClone(input.commits.run), options: structuredClone(input.runtimeOptions), env: input.env, signal, redact: input.redact,
     });
     if (typeof sandbox?.close !== 'function') throw new Error('Sandbox close is required.');
     stage = 'sandbox environment validation';
@@ -423,7 +436,7 @@ async function runServe(input, id, scratch, { parentEnv, signal, captureDataset,
     }
     return { exitCode: 0, served: true, message };
   } catch (error) {
-    return { exitCode: 1, served: false, issue: runIssue(stage, signal, error) };
+    return { exitCode: 1, served: false, issue: runIssue(stage, signal, error, { redact: input.redact }) };
   } finally {
     if (typeof sandbox?.close === 'function') {
       await sandbox.close().catch(() => {});
@@ -440,14 +453,16 @@ async function runtimePreflight(input, options) {
   if (input.target || input.builtInRuntime) return { problems: [], warnings: [] };
   const runtime = options.startSandbox ? options : await import(pathToFileURL(input.runtime).href);
   if (typeof runtime.preflight !== 'function') return { problems: [], warnings: [] };
-  const clean = list => (Array.isArray(list) ? list : []).filter(item => typeof item === 'string' && item.trim() && item.length <= 300 && !/[\x00-\x1f\x7f]/.test(item));
+  const clean = list => (Array.isArray(list) ? list : []).filter(item =>
+    typeof item === 'string' && item.trim() && (!input.redact || (item.length <= 300 && !/[\x00-\x1f\x7f]/.test(item))));
   try {
     const found = await runtime.preflight({
       workspace: input.workspace, commits: structuredClone(input.commits.run), options: structuredClone(input.runtimeOptions), env: input.env, signal: options.signal,
     });
     return Array.isArray(found) ? { problems: clean(found), warnings: [] } : { problems: clean(found?.problems), warnings: clean(found?.warnings) };
   } catch (error) {
-    return { problems: [`Runtime preflight failed${error?.proofSafe ? `: ${error.message}` : ''}.`], warnings: [] };
+    const detail = input.redact ? (error?.proofSafe ? `: ${error.message}` : '') : (error?.message ? `: ${error.message}` : '');
+    return { problems: [`Runtime preflight failed${detail}.`], warnings: [] };
   }
 }
 
@@ -487,7 +502,7 @@ async function runPhases(input, snapshot, id, scratch, options) {
       if (dataset == null) throw new Error('Dataset capture returned no dataset.');
     }
   } catch (error) {
-    const issue = runIssue(stage, signal, error);
+    const issue = runIssue(stage, signal, error, { redact: input.redact });
     return Object.fromEntries(sides.map(side => [side, { rows: [], issues: [issue], invoked: false }]));
   }
   const phases = {};
@@ -521,8 +536,13 @@ async function runInputs(input, args, {
     const entries = await readLedger(input.ticketDir);
     if (!entries.length) return { exitCode: 1, summary: `No runs recorded for ${input.ticket} yet (.proofs/${input.ticket}/ledger.json).` };
     const { text, complete } = summarize({
-      ticket: input.ticket, acs: input.acs, entries, profileNames: Object.keys(input.profiles),
-      isAncestor: (repo, a, b) => isAncestor(join(input.workspace, repo), a, b, parentEnv.PATH),
+      ticket: input.ticket, acs: input.acs, entries,
+      profileNames: Object.keys(input.profiles),
+      profiles: input.profiles,
+      before: input.before,
+      after: input.after,
+      redact: input.redact,
+      isAncestor: (repo, a, b) => isAncestor(resolve(input.workspace, repo), a, b, parentEnv.PATH),
     });
     return { exitCode: complete ? 0 : 1, summary: text };
   }
@@ -588,7 +608,7 @@ async function runInputs(input, args, {
 
   let { report, exitCode, statuses } = makeReport(input, id, phases);
   let diagnosticsDir;
-  if (exitCode !== 0 || input.debug || phases.run.issues.length > 0) {
+  if (!input.redact || exitCode !== 0 || input.debug || phases.run.issues.length > 0) {
     diagnosticsDir = await collectDiagnostics(scratch, runDir, 'run');
   }
   try {
@@ -607,13 +627,21 @@ async function runInputs(input, args, {
   }))
     .then(() => undefined, () => 'Run was not added to .proofs-out/runs.json.');
   // The durable ledger feeds --summary; like the index, a failed write is a warning beside the report.
-  const ledgerWarning = await appendLedger(input.ticketDir, input.ticket, ledgerEntry(input, id, { startedAt, exitCode, statuses, build: phases.run.build, args }))
+  const observed = {};
+  for (const row of phases.run.rows ?? []) {
+    if (!observed[row.ac]) observed[row.ac] = [];
+    observed[row.ac].push(`${row.adapter}: ${row.status} — ${row.observed}`);
+  }
+  const ledgerWarning = await appendLedger(input.ticketDir, input.ticket, ledgerEntry(input, id, {
+    startedAt, exitCode, statuses, build: phases.run.build, args,
+    context: phases.run.context, observed, issues: phases.run.issues,
+  }))
     .then(() => undefined, () => `Run was not added to .proofs/${input.ticket}/ledger.json.`);
   let dashboardPath;
   let dashboardWarning;
   if (!runsWarning) {
     try {
-      ({ path: dashboardPath } = await writeDashboard(out));
+      ({ path: dashboardPath } = await writeDashboard(out, { redact: input.redact }));
     } catch {
       dashboardWarning = 'Dashboard .proofs-out/dashboard.html could not be updated.';
     }
@@ -655,8 +683,8 @@ async function main() {
     if (result.dashboardWarning) console.error(result.dashboardWarning);
     process.exitCode = result.exitCode;
   } catch (error) {
-    // Native filesystem errors can contain arbitrary input paths; do not forward them.
-    console.error(error.code ? 'Proof runner could not read inputs or write its report.' : error.message);
+    const redact = process.argv.slice(2).includes('--redact');
+    console.error(redact && error.code ? 'Proof runner could not read inputs or write its report.' : error.message);
     process.exitCode = 1;
   } finally {
     process.removeListener('SIGINT', cancel);

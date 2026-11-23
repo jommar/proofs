@@ -30,10 +30,10 @@ async function workspace(t) {
   await mkdir(repo);
   git(repo, 'init', '-q');
   git(repo, '-c', 'user.name=Proof Test', '-c', 'user.email=proof@example.invalid', 'commit', '-qm', 'base', '--allow-empty');
-  for (const name of ['bdd', 'api']) {
-    await mkdir(join(root, '.proofs', ticket, name), { recursive: true });
-    await writeFile(join(root, '.proofs', ticket, name, 'placeholder.check'), 'placeholder check');
-  }
+  await mkdir(join(root, '.proofs', ticket, 'bdd'), { recursive: true });
+  await writeFile(join(root, '.proofs', ticket, 'bdd', 'checks.spec.mjs'), "test('claim @AC1', () => {});\n");
+  await mkdir(join(root, '.proofs', ticket, 'api'), { recursive: true });
+  await writeFile(join(root, '.proofs', ticket, 'api', 'placeholder.check'), 'placeholder check');
   await writeFile(join(root, '.proofs', ticket, 'manifest.json'), JSON.stringify({ acs: [{ id: 'AC1', claim: 'Synthetic claim' }] }));
   await writeFile(join(root, 'runtime.mjs'), 'throw new Error("must not import the runtime fixture");\n');
   return { root, args: [ticket, '--worktree', 'app=app', '--runtime', 'runtime.mjs'] };
@@ -149,6 +149,12 @@ test('a real run prints its id and pid, each phase once, then one result word pe
   assert.match(report, /^\| AC3 — .* \| Blocked — Uncovered/m);
   const printed = lines.join('\n');
   for (const text of [...claims, 'secret-looking evidence', root, 'localhost']) assert.ok(!printed.includes(text), text);
+  assert.ok(report.includes('secret-looking evidence'), 'default unredacted report includes observed text');
+
+  lines.length = 0;
+  const redactedOutcome = await run([...args, '--redact'], deps);
+  assert.equal(redactedOutcome.exitCode, 1);
+  for (const text of [...claims, 'secret-looking evidence', root, 'localhost']) assert.ok(!lines.join('\n').includes(text), text);
 
   // --ac marks the others Skipped; a throwing console never fails or changes the run.
   const filtered = await run([...args, '--ac', 'AC1'], { ...deps, announce: () => { throw new Error('stderr closed'); } });

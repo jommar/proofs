@@ -78,17 +78,33 @@ test('runs setup before start and teardown on close, and forwards only named var
   assert.equal(existsSync(marker), true);
 });
 
-test('a service that never listens fails the start and leaves nothing running', async t => {
+test('a service that never listens fails with full URL by default and stripped path under redact: true', async t => {
   const { root, repo, commits } = await fixture(t);
   const options = { services: { app: { start: 'sleep 30', readySeconds: 1 } } };
-  await assert.rejects(startSandbox({ id: 'proof-z', dir: join(root, 'side'), commits: { app: { repo, sha: commits[0] } }, options, signal: new AbortController().signal }), /app: start failed \(did not answer \/ within 1s\)/);
+  await assert.rejects(
+    startSandbox({ id: 'proof-z', dir: join(root, 'side'), commits: { app: { repo, sha: commits[0] } }, options, signal: new AbortController().signal }),
+    error => /app: start failed/.test(error.message) && /http:\/\/127\.0\.0\.1:\d+\//.test(error.message),
+  );
+  await assert.rejects(
+    startSandbox({ id: 'proof-z-redacted', dir: join(root, 'side-redacted'), commits: { app: { repo, sha: commits[0] } }, options, signal: new AbortController().signal, redact: true }),
+    error => error.proofSafe === true && /app: start failed \(did not answer \/ within 1s\)/.test(error.message) && !error.message.includes('127.0.0.1'),
+  );
 });
 
-test('a failing setup command and a canceled start both reject', async t => {
+test('a failing setup command surfaces command/output by default, redacts under redact: true, and a canceled start rejects', async t => {
   const { root, repo, commits } = await fixture(t);
   const pins = { app: { repo, sha: commits[0] } };
-  await assert.rejects(startSandbox({ id: 'proof-s', dir: join(root, 'a'), commits: pins, signal: new AbortController().signal,
-    options: { services: { app: { setup: ['exit 3'], start: 'node server.js' } } } }), /app: setup command 1 failed \(exited with code 3\)/);
+  const setupCmd = 'echo SETUP_ERR_DETAIL >&2; exit 3';
+  await assert.rejects(
+    startSandbox({ id: 'proof-s', dir: join(root, 'a'), commits: pins, signal: new AbortController().signal,
+      options: { services: { app: { setup: [setupCmd], start: 'node server.js' } } } }),
+    error => /app: setup command 1 failed/.test(error.message) && /exited with code 3/.test(error.message) && error.message.includes('SETUP_ERR_DETAIL'),
+  );
+  await assert.rejects(
+    startSandbox({ id: 'proof-s-redacted', dir: join(root, 'a-redacted'), commits: pins, signal: new AbortController().signal, redact: true,
+      options: { services: { app: { setup: [setupCmd], start: 'node server.js' } } } }),
+    error => error.proofSafe === true && /app: setup command 1 failed \(exited with code 3\)/.test(error.message) && !error.message.includes('SETUP_ERR_DETAIL'),
+  );
   const controller = new AbortController();
   controller.abort(new Error('canceled'));
   await assert.rejects(startSandbox({ id: 'proof-c', dir: join(root, 'b'), commits: pins, signal: controller.signal,
@@ -159,14 +175,18 @@ test('multiple services sharing one app get isolated export trees and non-collid
   await sandbox.close();
 });
 
-test('a spawn error on service start rejects cleanly instead of crashing with an unhandled error event', async t => {
+test('a spawn error on service start surfaces spawn detail by default and redacts under redact: true', async t => {
   const { root, repo, commits } = await fixture(t);
   const options = {
     services: { app: { env: { PATH: '/nonexistent-proofs-bin' }, start: 'node server.js', readySeconds: 2 } },
   };
   await assert.rejects(
     startSandbox({ id: 'proof-spawn', dir: join(root, 'spawn'), commits: { app: { repo, sha: commits[0] } }, options, signal: new AbortController().signal }),
-    error => error.proofSafe === true && /app: start failed/.test(error.message),
+    error => /app: start failed/.test(error.message) && /ENOENT|not found|spawn/i.test(error.message),
+  );
+  await assert.rejects(
+    startSandbox({ id: 'proof-spawn-redacted', dir: join(root, 'spawn-redacted'), commits: { app: { repo, sha: commits[0] } }, options, signal: new AbortController().signal, redact: true }),
+    error => error.proofSafe === true && /app: start failed/.test(error.message) && !/ENOENT/.test(error.message),
   );
 });
 

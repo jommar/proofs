@@ -77,7 +77,7 @@ A target profile file (`.proofs/targets.json`) defines each environment once so 
 | --- | --- |
 | `description` | Short human-readable note for `--plan` and docs. |
 | `urls` | Present for running environments (`--url` mode); omit for local `--worktree` profiles. Map of names to `http(s)://host[:port]` origins, or `null` to require `--url <name>=<origin>`. |
-| `context` | Non-secret `key: value` strings exposed as `PROOF_CONTEXT_<KEY>` in `--url` runs (ignored in `--worktree` mode, where the runtime supplies context). Set a key to `null` to require `--context key=value` at runtime (useful for tenant slugs). |
+| `context` | Non-secret `key: value` strings exposed as `PROOF_CONTEXT_<KEY>` in both `--url` and `--worktree` runs (in `--worktree` mode, merged lowest-to-highest: `manifest.runtimeOptions.context` < `profile.context` defaults < CLI `--context`). Set a key to `null` to require `--context key=value` at runtime (useful for tenant slugs). |
 | `insecureTls` | Boolean (`true` skips TLS verification for local self-signed certs in `--url` runs; ignored in `--worktree` mode). |
 | `login` | `{ "usernameEnv": "...", "passwordEnv": "..." }` (env variable names only). |
 | `personas` | Map of persona names to `{ usernameEnv, passwordEnv }`, or `{}` to reuse the profile's `login`. |
@@ -88,7 +88,7 @@ A target profile file (`.proofs/targets.json`) defines each environment once so 
 | `defaultSource` | Default key in `sources` when neither `--source` nor a raw `sourceEnv` value is set. |
 | `version` | `{ "url": "<originName>", "path": "/version", "field": "commit" }` (`field` optional) to record the served build and support `--expect-commit <sha>`. |
 
-Explicit CLI flags (`--url`, `--context`, `--login`, `--insecure-tls`, `--persona`, `--source`) always override the profile. Note that `--context`, `--branch`, and `--insecure-tls` apply only in `--url` mode and are rejected with `--worktree`.
+Explicit CLI flags (`--url`, `--context`, `--login`, `--insecure-tls`, `--persona`, `--source`) always override the profile. `--context` works in both `--url` and `--worktree` modes; `--branch` and `--insecure-tls` apply only in `--url` mode and are rejected with `--worktree`.
 
 ## Personas, capabilities, and writes
 
@@ -135,7 +135,7 @@ When a ticket's checks depend on specific baseline data in the source DB, declar
 
 During `--plan` and `--check`, the harness runs `probe` against each configured source (with `PROOF_SOURCE_URL` and `PROOF_SOURCE_CHECKS` in its environment) and prints `qualifies`, `does not qualify`, or `unknown` per source.
 
-A probe script must be **read-only** and print one JSON line per check on stdout with only `id`, `ok`, and optional `reason` (must start with a lowercase letter `a-z`, followed by `a-z0-9_`, up to 48 chars total):
+A probe script must be **read-only** and print one JSON line per check on stdout with `id`, `ok`, and optional `reason` (to stay compatible with `--redact`, keep `reason` as a short `snake_case` code starting with `a-z`, up to 48 chars, with no extra fields):
 
 ```js
 // .proofs/<ID>/setup/probe.cjs
@@ -146,4 +146,4 @@ for (const c of checks) {
 }
 ```
 
-Any extra JSON field is rejected by the harness so a probe cannot accidentally leak row values into `--plan` or `--check` output.
+By default (unredacted), extra JSON fields, freeform string `reason` values, and probe/`passwordCommand` stderr are allowed for debugging. Under `--redact`, any extra JSON field or non-`snake_case` `reason` is rejected and stderr is discarded so a probe cannot leak row values or secrets into `--plan` or `--check` output.

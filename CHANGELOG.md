@@ -2,6 +2,18 @@
 
 All notable changes to `proofs` are documented in this file.
 
+## 2026-11-23
+
+### Changed
+- **Unredacted output by default with `--redact` / `PROOF_REDACT=1` counterpart:** `run.mjs` and `dashboard.mjs` now emit full unredacted reports, `--plan`/`--check` output, `ledger.json` (mode `0o600`), `runs.json`, `dashboard.html` (with embedded text `diagnostics/`), error messages, and adapter NDJSON by default for local debugging. Pass `--redact` (propagated as `PROOF_REDACT=1` to adapters) to restore the strict redacted, secret-free counterpart (`proofSafe`-only errors, `[redacted]` scrubbing, masked commands, `0o644` secret-free `ledger.json`, and no embedded diagnostics in `dashboard.html`). Tracked `.proofs/targets.json` profile validation remains strictly secret-free.
+- **`--summary` persona and multi-commit accuracy:** `--summary` now distinguishes an AC whose required persona was never run (`Not run (<persona>)` plus a warning) from genuine `N/A` (missing capability or writes denied). When `ledger.json` holds more than two local commit sets, `--summary` compares the oldest ancestor to the newest commit set and warns about omitted sets.
+
+### Added
+- **Offline static check validation in `--plan` and `--check`:** Extracted `bdd/tags.mjs` and `api/validate.mjs` so `--plan` and `--check` validate BDD specs (unknown `@AC` tags, multiple distinct `@AC` tags on one test), API `proof.json`/`.bru` files (schema, parsing, unique `meta.seq`, AC IDs, and `auth: "runtime"` in `--url` mode without `PROOF_API_HEADERS`), and warn on uncovered applicable ACs before starting a sandbox.
+- **Richer API failure diagnostics and `--debug` pass logging:** `api/bruno.mjs` exports `evaluateAssertion` and `api/run.mjs` logs assertion `name`, `operator`, `expected`, and `actual` values, `bodyStatus`/`bodyShape` mismatches, and prerequisite capture failures to `diagnostics/api/api.log`. With `--debug` (`PROOF_DEBUG=1`), `api.log` also records HTTP status, content-type, headers (filtering sensitive headers under `PROOF_REDACT=1`), and a response body snippet on passing requests.
+- **`--before <sha>` and `--after <sha>` for `--summary`:** Explicitly select which local commit sets to compare in `--summary`.
+- **`--context key=value` in `--worktree` mode:** Supported alongside `--url` with 3-way precedence (`runtimeOptions.context` < `profile.context` defaults < CLI `--context`), reaching adapters as `PROOF_CONTEXT_<KEY>` (including custom runtimes) and recorded in `--plan`, `report.md`, `runs.json`, and `ledger.json`.
+
 ## 2026-11-21
 
 ### Changed

@@ -1,21 +1,25 @@
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { InvalidRunsIndexError, UnsafeOutputDirError, writeDashboard } from './lib/dashboard.mjs';
 
-// Builds a self-contained .proofs-out/dashboard.html from runs.json and redacted report.md files.
-// Usage: node proofs/dashboard.mjs [--out <.proofs-out dir>]
+// Builds a self-contained .proofs-out/dashboard.html from runs.json, report.md, and diagnostics/.
+// Usage: node proofs/dashboard.mjs [--out <.proofs-out dir>] [--redact]
 const args = process.argv.slice(2);
 let out;
-if (args.length === 0) {
-  out = fileURLToPath(new URL('.proofs-out', import.meta.url));
-} else if (args.length === 2 && args[0] === '--out' && args[1] && !args[1].startsWith('-')) {
-  out = args[1];
-} else {
-  console.error('Usage: node proofs/dashboard.mjs [--out <.proofs-out dir>]');
-  process.exit(2);
+let redact = false;
+for (let i = 0; i < args.length; i++) {
+  if (args[i] === '--redact' && !redact) {
+    redact = true;
+  } else if (args[i] === '--out' && out === undefined && args[i + 1] && !args[i + 1].startsWith('-')) {
+    out = args[++i];
+  } else {
+    console.error('Usage: node proofs/dashboard.mjs [--out <.proofs-out dir>] [--redact]');
+    process.exit(2);
+  }
 }
+if (out === undefined) out = fileURLToPath(new URL('.proofs-out', import.meta.url));
 
 try {
-  const { path, ticketCount, runCount } = await writeDashboard(out);
+  const { path, ticketCount, runCount } = await writeDashboard(out, { redact });
   console.log(`Dashboard: ${path} (${ticketCount} ticket(s), ${runCount} run(s))`);
   console.log(`Open: ${pathToFileURL(path).href}`);
 } catch (error) {
@@ -26,7 +30,7 @@ try {
   } else if (error instanceof SyntaxError || error instanceof InvalidRunsIndexError) {
     console.error(`Cannot parse ${out}/runs.json; the index file is corrupted or invalid.`);
   } else {
-    console.error(`Cannot write ${out}/dashboard.html.`);
+    console.error(redact ? `Cannot write ${out}/dashboard.html.` : `Cannot write ${out}/dashboard.html: ${error?.message ?? error}`);
   }
   process.exit(1);
 }

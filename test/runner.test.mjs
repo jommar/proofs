@@ -245,17 +245,33 @@ test('one capture and one run: allowlisted env, scoped credentials, private CSVs
   assert.match(report, /^\| AC1 .*Pass.*checked \\\| screen/m);
   assert.match(report, /^\| AC2 .*Pass/m);
   assert.match(report, /matching=1, visible=true/);
-  assert.doesNotMatch(report, /fake-fixture|private-csv-record|fake-ambient-secret|fake-runtime-secret|fake-api/);
-  assert.match(report, /redacted local credential/);
+  assert.match(report, /fake-api-token and fake-api-cookie/, 'unredacted default preserves observed credential text');
+  assert.doesNotMatch(report, /redacted local credential/);
   assert.deepEqual(await readdir(join(runResult.reportPath, '..')), ['report.md']);
   const index = JSON.parse(await readFile(join(root, '.proofs-out', 'runs.json'), 'utf8'));
   const [[runId, entry]] = Object.entries(index[ticket]);
   assert.equal(runResult.reportPath, join(root, '.proofs-out', ticket, runId, 'report.md'));
   assert.equal(entry.type, 'worktree');
   assert.equal(entry.exitCode, 0);
+  assert.equal(entry.redacted, false);
   assert.deepEqual(entry.args, [...args, '--runtime', 'runtime.mjs']);
   assert.equal(entry.worktrees[0].sha, sha);
-  assert.doesNotMatch(JSON.stringify(index), /fake-fixture|fake-ambient-secret|fake-runtime-secret|fake-api/);
+
+  // --redact counterpart scrubs local credentials from report.md and runs.json.
+  await writeFile(join(bddDir, 'check.spec.mjs'), 'pinned browser check');
+  await writeFile(join(apiDir, 'proof.json'), 'pinned API check');
+  await writeFile(join(ticketDir(root), 'examples', 'fixture.csv'), 'private-csv-record');
+  const redactedResult = await execute(root, { ...deps, parentEnv: {
+    PATH: process.env.PATH, AMBIENT_FAKE_SECRET: 'fake-ambient-secret', NODE_OPTIONS: '--inspect', NODE_EXTRA_CA_CERTS: '/ambient-cert',
+  } }, [...args, '--redact']);
+  const redactedReport = await readFile(redactedResult.reportPath, 'utf8');
+  assert.equal(redactedResult.exitCode, 0, redactedReport);
+  assert.doesNotMatch(redactedReport, /fake-fixture|private-csv-record|fake-ambient-secret|fake-runtime-secret|fake-api/);
+  assert.match(redactedReport, /redacted local credential/);
+  const redactedIndex = JSON.parse(await readFile(join(root, '.proofs-out', 'runs.json'), 'utf8'));
+  const redactedId = redactedResult.reportPath.split('/').at(-2);
+  assert.equal(redactedIndex[ticket][redactedId].redacted, true);
+  assert.doesNotMatch(JSON.stringify(redactedIndex[ticket][redactedId]), /fake-fixture|fake-ambient-secret|fake-runtime-secret|fake-api/);
 });
 
 test('proof inputs digest ignores app revisions and runtime options but detects AC and CSV edits', async t => {
@@ -368,7 +384,7 @@ test('rejects links, special files, and generated private artifacts in check dir
   await assert.rejects(execute(root, {}, [ticket, '--plan']), /generated or private/i);
 });
 
-test('invalid, absent, and nonzero-pass results block the result and do not echo raw values', async t => {
+test('invalid, absent, and nonzero-pass results block the result; raw values are kept by default and scrubbed under --redact', async t => {
   const { root } = await workspace(t);
   await adapter(root);
   await adapter(root, 'api');
@@ -389,7 +405,7 @@ test('invalid, absent, and nonzero-pass results block the result and do not echo
         case 'launch': throw new Error('RAW-PRIVATE-OUTPUT');
       }
     };
-    const runResult = await execute(root, deps);
+    const runResult = await execute(root, deps, [ticket, '--redact']);
     assert.equal(runResult.exitCode, 1, failure);
     assert.ok(deps.events.includes('close-run'), failure);
     const report = await readFile(runResult.reportPath, 'utf8');
@@ -398,6 +414,31 @@ test('invalid, absent, and nonzero-pass results block the result and do not echo
     assert.match(report, /## Run issues[\s\S]*bdd adapter/, failure);
     assert.doesNotMatch(report, /RAW-PRIVATE-OUTPUT/, failure);
   }
+
+  // Unredacted default: structured string facts are accepted, launch errors surface detail, and nonzero exit still withholds pass.
+  const structuredDeps = fakes();
+  structuredDeps.invoke = async ({ env }) => {
+    await writeResults(env.PROOF_RESULTS, [result('pass', { secret: 'RAW-PRIVATE-OUTPUT' })]);
+    return 0;
+  };
+  const structured = await execute(root, structuredDeps);
+  assert.equal(structured.exitCode, 0);
+  assert.match(await readFile(structured.reportPath, 'utf8'), /RAW-PRIVATE-OUTPUT/);
+
+  const launchDeps = fakes();
+  launchDeps.invoke = async () => { throw new Error('RAW-PRIVATE-OUTPUT'); };
+  const launched = await execute(root, launchDeps);
+  assert.equal(launched.exitCode, 1);
+  assert.match(await readFile(launched.reportPath, 'utf8'), /RAW-PRIVATE-OUTPUT/);
+
+  const nonzeroDeps = fakes();
+  nonzeroDeps.invoke = async ({ env }) => {
+    await writeResults(env.PROOF_RESULTS, [result('pass', 'RAW-PRIVATE-OUTPUT')]);
+    return 2;
+  };
+  const nonzero = await execute(root, nonzeroDeps);
+  assert.equal(nonzero.exitCode, 1);
+  assert.match(await readFile(nonzero.reportPath, 'utf8'), /^\| AC1 .*Blocked/m);
 });
 
 test('missing adapters leave ACs uncovered; a fail or blocked result cannot exit zero', async t => {
@@ -525,27 +566,38 @@ test('--help prints grouped flags, examples and the workspace tickets with their
   assert.equal(bad.stdout, '');
 });
 
-test('capture, start, env validation, and cleanup errors surface separately without leaked exception text', async t => {
+test('capture, start, env validation, and cleanup errors include exception text by default and redact it under --redact', async t => {
   const { root } = await workspace(t);
   await adapter(root);
   for (const stage of ['capture', 'start', 'env', 'close']) {
-    const deps = fakes();
-    const start = deps.startSandbox;
-    const capture = deps.captureDataset;
-    const fail = () => { throw new Error('RAW-INFRA-SECRET'); };
-    deps.captureDataset = stage === 'capture' ? fail : capture;
-    deps.startSandbox = async input => {
-      if (stage === 'start') return fail();
-      const side = await start(input);
-      if (stage === 'env') side.env = {};
-      if (stage === 'close') side.close = async () => {
-        deps.events.push('attempted-close-run');
-        await mkdir(join(input.dir, 'runtime-fake'));
-        fail();
+    const mkDeps = () => {
+      const deps = fakes();
+      const start = deps.startSandbox;
+      const capture = deps.captureDataset;
+      const fail = () => { throw new Error('RAW-INFRA-SECRET'); };
+      deps.captureDataset = stage === 'capture' ? fail : capture;
+      deps.startSandbox = async input => {
+        if (stage === 'start') return fail();
+        const side = await start(input);
+        if (stage === 'env') side.env = {};
+        if (stage === 'close') side.close = async () => {
+          deps.events.push('attempted-close-run');
+          await mkdir(join(input.dir, 'runtime-fake'));
+          fail();
+        };
+        return side;
       };
-      return side;
+      return deps;
     };
-    const outcome = await execute(root, deps);
+
+    const unredactedDeps = mkDeps();
+    const unredactedOutcome = await execute(root, unredactedDeps);
+    assert.equal(unredactedOutcome.exitCode, 1, stage);
+    const unredactedReport = await readFile(unredactedOutcome.reportPath, 'utf8');
+    if (stage !== 'env') assert.match(unredactedReport, /RAW-INFRA-SECRET/, `${stage} unredacted should include error message`);
+
+    const deps = mkDeps();
+    const outcome = await execute(root, deps, [ticket, '--redact']);
     assert.equal(outcome.exitCode, 1, stage);
     const report = await readFile(outcome.reportPath, 'utf8');
     assert.doesNotMatch(report, /RAW-INFRA-SECRET/, stage);
@@ -632,8 +684,15 @@ test('real child invocation accepts only the absolute ticket-dir argument and su
     cwd: tmpdir(), encoding: 'utf8', env: { ...process.env, INSIDE_TEST_SECRET: 'ambient' },
   });
   const report = await readFile(output.trim().slice('Report: '.length), 'utf8');
-  assert.doesNotMatch(report, /RAW-CHILD-SECRET|fake-fixture-password/);
+  assert.match(report, /fake-fixture-password accepted/, 'unredacted default preserves observed credential text');
   assert.match(report, /^\| AC1 .*Pass/m);
+
+  const redactedOutput = execFileSync(process.execPath, [harness, ticket, '--workspace', root, '--runtime', 'runtime.mjs', '--worktree', 'web_ui=web_ui', '--redact'], {
+    cwd: tmpdir(), encoding: 'utf8', env: { ...process.env, INSIDE_TEST_SECRET: 'ambient' },
+  });
+  const redactedReport = await readFile(redactedOutput.trim().slice('Report: '.length), 'utf8');
+  assert.doesNotMatch(redactedReport, /RAW-CHILD-SECRET|fake-fixture-password/);
+  assert.match(redactedReport, /^\| AC1 .*Pass/m);
 });
 
 test('a timed-out adapter cannot publish evidence; cleanup still runs', { timeout: 5000 }, async t => {
@@ -704,7 +763,7 @@ test('rejects origin-shaped URLs with paths or credentials and invalid header/co
       const { env, close } = await start(input);
       return { env: { ...env, ...invalid }, close };
     };
-    const outcome = await execute(root, deps);
+    const outcome = await execute(root, deps, [ticket, '--redact']);
     assert.equal(outcome.exitCode, 1);
     assert.ok(deps.events.includes('close-run'));
     assert.ok(!deps.events.includes('api-run'));
@@ -730,7 +789,6 @@ test('--url checks a running environment: no runtime, no pins, bad flags rejecte
   await reject(['--url', 'a=https://x.test', '--url', 'a=https://y.test'], /once/);
   await reject(['--url', 'bad name=https://x.test'], /names must be/);
   await reject(['--url', 'https://x.test', '--runtime', 'runtime.mjs'], /do not combine/);
-  await reject([...feature, '--context', 'tenant=acme'], /only with --url/);
   await reject([...feature, '--branch', 'x'], /only with --url/);
   await reject([...feature, '--insecure-tls'], /only with --url/);
 });
@@ -764,7 +822,18 @@ test('--url runs the checks once against the named origins and passes the operat
   assert.match(report, /## Target/);
   assert.match(report, /^\| AC \| Result \|$/m);
   assert.match(report, /^\| AC1 .*Pass — bdd: pass/m);
-  assert.doesNotMatch(report, /fake-operator-pass|Before|After/);
+  assert.doesNotMatch(report, /Before|After/);
+
+  const redacted = await run([ticket, '--url', 'legacy=https://trips.example.test:8443', '--context', 'tenant=acme', '--branch', 'feature/x', '--insecure-tls', '--redact'], {
+    workspace: root, parentEnv,
+    invoke: async ({ env: e }) => {
+      assert.equal(e.PROOF_REDACT, '1');
+      await writeResults(e.PROOF_RESULTS, [result('pass', 'the check passed against the environment')]);
+      return 0;
+    },
+  });
+  assert.equal(redacted.exitCode, 0);
+  assert.doesNotMatch(await readFile(redacted.reportPath, 'utf8'), /fake-operator-pass|Before|After/);
 });
 
 test('--url without --insecure-tls verifies TLS and does not forward the flag', async t => {
@@ -783,16 +852,22 @@ test('--url without --insecure-tls verifies TLS and does not forward the flag', 
 const SERVER = `node -e "require('node:http').createServer((q, s) => s.end('ok')).listen(Number(process.env.PORT), '127.0.0.1')"`;
 const builtIn = (manifest, services) => { manifest.runtimeOptions = { services }; };
 
-test('a built-in runtime startup failure names the service, step and exit code in the report', async t => {
+test('a built-in runtime startup failure includes command detail by default and redacts it under --redact', async t => {
   const { root, manifest, save } = await workspace(t);
-  builtIn(manifest, { app: { app: names[0], setup: ['true', 'exit 3'], start: 'node nothing.js' } });
+  builtIn(manifest, { app: { app: names[0], setup: ['true', 'echo SETUP_BOOM >&2; exit 3'], start: 'node nothing.js' } });
   await save();
   await adapter(root);
   const outcome = await run([ticket, '--worktree', names[0]], { workspace: root, parentEnv: { PATH: process.env.PATH }, invoke: async () => assert.fail('no adapter runs when startup fails') });
   assert.equal(outcome.exitCode, 1);
   const report = await readFile(outcome.reportPath, 'utf8');
-  assert.match(report, /^- Failed during sandbox startup: app: setup command 2 failed \(exited with code 3\)\./m);
-  assert.doesNotMatch(report, /nothing\.js|node -e/, 'command text is never shown');
+  assert.match(report, /app: setup command 2 failed/);
+  assert.match(report, /SETUP_BOOM/, 'unredacted default includes command output');
+
+  const redacted = await run([ticket, '--worktree', names[0], '--redact'], { workspace: root, parentEnv: { PATH: process.env.PATH }, invoke: async () => assert.fail('no adapter runs when startup fails') });
+  assert.equal(redacted.exitCode, 1);
+  const redactedReport = await readFile(redacted.reportPath, 'utf8');
+  assert.match(redactedReport, /^- Failed during sandbox startup: app: setup command 2 failed \(exited with code 3\)\./m);
+  assert.doesNotMatch(redactedReport, /nothing\.js|node -e|SETUP_BOOM/, 'command text and output are hidden under --redact');
 });
 
 test('--check starts the sandbox without running adapters and leaves no report', async t => {
@@ -1105,7 +1180,13 @@ test('private diagnostics retain service.log on startup/--check failure and adap
   assert.equal(runFail.exitCode, 1);
   assert.ok(runFail.diagnosticsDir);
   assert.match(await readFile(join(runFail.diagnosticsDir, 'service.log'), 'utf8'), /SECRET_STARTUP_ERR/);
-  assert.doesNotMatch(await readFile(runFail.reportPath, 'utf8'), /SECRET_STARTUP_ERR/, 'report stays redacted');
+  assert.match(await readFile(runFail.reportPath, 'utf8'), /SECRET_STARTUP_ERR/, 'unredacted default includes startup error output in report');
+
+  const redactedFail = await run([ticket, '--worktree', names[0], '--redact'], { workspace: root, parentEnv: { PATH: process.env.PATH } });
+  assert.equal(redactedFail.exitCode, 1);
+  assert.ok(redactedFail.diagnosticsDir);
+  assert.match(await readFile(join(redactedFail.diagnosticsDir, 'service.log'), 'utf8'), /SECRET_STARTUP_ERR/);
+  assert.doesNotMatch(await readFile(redactedFail.reportPath, 'utf8'), /SECRET_STARTUP_ERR/, 'report stays redacted under --redact');
 
   const debugPass = await run([ticket, '--url', 'https://trips.example.test', '--debug'], {
     workspace: root, parentEnv: { PATH: process.env.PATH },
@@ -1200,4 +1281,112 @@ test('recordRun automatically recovers a stale .runs.lock left by a killed proce
   const index = JSON.parse(await readFile(join(out, 'runs.json'), 'utf8'));
   assert.ok(index['T-STALE']['run-1']);
   assert.ok(!(await readdir(out)).includes('.runs.lock'));
+});
+
+test('offline preflight validates BDD specs for unknown tags, multi-AC tests, and uncovered ACs without starting a sandbox', async t => {
+  const { root, manifest, save } = await workspace(t);
+  manifest.acs = [
+    { id: 'AC1', claim: 'First claim' },
+    { id: 'AC2', claim: 'Second claim' },
+    { id: 'AC3', claim: 'Third claim' },
+  ];
+  await save();
+  const bddDir = join(ticketDir(root), 'bdd');
+  await mkdir(bddDir, { recursive: true });
+  await writeFile(join(bddDir, 'checks.spec.mjs'), [
+    "test('unknown tag @AC99', () => {});",
+    "test('two distinct tags @AC1 @AC2', () => {});",
+  ].join('\n') + '\n');
+
+  const deps = {
+    workspace: root,
+    parentEnv: { PATH: process.env.PATH },
+    startSandbox: async () => assert.fail('sandbox must not start when offline preflight finds BDD problems'),
+    invoke: async () => assert.fail('adapters must not run during --plan or --check'),
+  };
+
+  const plan = await run([ticket, '--worktree', 'web_ui=web_ui', '--runtime', 'runtime.mjs', '--plan'], deps);
+  assert.equal(plan.exitCode, 1, plan.plan);
+  assert.match(plan.plan, /Problem:.*AC99/);
+  assert.match(plan.plan, /Problem:.*AC1.*AC2|Problem:.*multiple.*@AC/i);
+  assert.match(plan.plan, /Warning:.*AC3/i);
+
+  const check = await run([ticket, '--worktree', 'web_ui=web_ui', '--runtime', 'runtime.mjs', '--check'], deps);
+  assert.equal(check.exitCode, 1, check.check);
+  assert.match(check.check, /NOT READY/);
+  assert.match(check.check, /AC99/);
+  assert.match(check.check, /AC1.*AC2|multiple.*@AC/i);
+  assert.match(check.check, /AC3/);
+});
+
+test('worktree context merges runtimeOptions, profile, and CLI with 3-way precedence and records it everywhere', async t => {
+  const { root, manifest, save } = await workspace(t);
+  await changed(root);
+  manifest.runtimeOptions = { context: { a: '1', b: '1' } };
+  await save();
+  await writeFile(join(root, '.proofs', 'targets.json'), JSON.stringify({
+    targets: {
+      local: {
+        context: { b: '2', c: null },
+      },
+    },
+  }));
+  const bddDir = join(ticketDir(root), 'bdd');
+  await mkdir(bddDir, { recursive: true });
+  await writeFile(join(bddDir, 'checks.spec.mjs'), "test('main @AC1', () => {});\n");
+
+  // Missing required local profile context key c fails preflight.
+  const missingPlan = await run([ticket, '--target', 'local', '--worktree', 'web_ui=candidate', '--runtime', 'runtime.mjs', '--plan'], {
+    workspace: root, parentEnv: { PATH: process.env.PATH },
+  });
+  assert.equal(missingPlan.exitCode, 1);
+  assert.match(missingPlan.plan, /Problem:.*context\.c/);
+
+  const args = [ticket, '--target', 'local', '--worktree', 'web_ui=candidate', '--runtime', 'runtime.mjs', '--context', 'b=3', '--context', 'c=4'];
+  const plan = await run([...args, '--plan'], { workspace: root, parentEnv: { PATH: process.env.PATH } });
+  assert.equal(plan.exitCode, 0, plan.plan);
+  assert.match(plan.plan, /Context:.*`a`=`1`/);
+  assert.match(plan.plan, /Context:.*`b`=`3`/);
+  assert.match(plan.plan, /Context:.*`c`=`4`/);
+
+  const seenOptions = [];
+  const seenEnv = [];
+  const outcome = await run(args, {
+    workspace: root,
+    parentEnv: { PATH: process.env.PATH },
+    startSandbox: async input => {
+      seenOptions.push(input.options);
+      // Custom runtime tries to set PROOF_CONTEXT_B itself; CLI --context must win via adapterEnv overlay.
+      return {
+        env: { PROOF_APP_URL: 'http://127.0.0.1:3999', PROOF_CONTEXT_B: 'from-runtime' },
+        close: async () => {},
+      };
+    },
+    invoke: async ({ env }) => {
+      seenEnv.push(env);
+      await writeResults(env.PROOF_RESULTS, [result('pass', 'context verified')]);
+      return 0;
+    },
+  });
+  assert.equal(outcome.exitCode, 0);
+  assert.deepEqual(seenOptions[0].context, { a: '1', b: '3', c: '4' });
+  assert.equal(seenEnv[0].PROOF_CONTEXT_A, '1');
+  assert.equal(seenEnv[0].PROOF_CONTEXT_B, '3');
+  assert.equal(seenEnv[0].PROOF_CONTEXT_C, '4');
+
+  const report = await readFile(outcome.reportPath, 'utf8');
+  assert.match(report, /## Inputs[\s\S]*Context:.*`a`=`1`/);
+  assert.match(report, /## Inputs[\s\S]*Context:.*`b`=`3`/);
+  assert.match(report, /## Inputs[\s\S]*Context:.*`c`=`4`/);
+
+  const runs = JSON.parse(await readFile(join(root, '.proofs-out', 'runs.json'), 'utf8'));
+  const runEntry = Object.values(runs[ticket])[0];
+  assert.ok(JSON.stringify(runEntry.context ?? {}).includes('"1"'), 'runs.json records worktree context a=1');
+  assert.ok(JSON.stringify(runEntry.context ?? {}).includes('"3"'), 'runs.json records worktree context b=3');
+  assert.ok(JSON.stringify(runEntry.context ?? {}).includes('"4"'), 'runs.json records worktree context c=4');
+
+  const ledger = JSON.parse(await readFile(join(ticketDir(root), 'ledger.json'), 'utf8'));
+  assert.ok(JSON.stringify(ledger.runs[0].context ?? {}).includes('"1"'), 'ledger.json records worktree context a=1');
+  assert.ok(JSON.stringify(ledger.runs[0].context ?? {}).includes('"3"'), 'ledger.json records worktree context b=3');
+  assert.ok(JSON.stringify(ledger.runs[0].context ?? {}).includes('"4"'), 'ledger.json records worktree context c=4');
 });

@@ -6,12 +6,13 @@ import { createServer } from 'node:http';
 import { createServer as createTlsServer } from 'node:https';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import test from 'node:test';
+import { describe, test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 
 const exec = promisify(execFile);
 const entry = fileURLToPath(new URL('./run.mjs', import.meta.url));
+const rootRunner = fileURLToPath(new URL('../run.mjs', import.meta.url));
 
 function bru({ name = 'Fake local proof', seq, path, method = 'get', target = 'PROOF_CATALOG2_URL', headers = '', body, assertions = 'res.status: eq 200', extra = '' }) {
   return `meta {
@@ -79,7 +80,7 @@ async function fake(t, handler, address = '127.0.0.1') {
 
 const verdicts = rows => rows.map(({ ac, status }) => [ac, status]);
 
-test('sequences native Bruno cases, captures synthetic IDs and reports repeated ACs without response values', async t => {
+test('sequences native Bruno cases, captures synthetic IDs and reports repeated ACs in redacted and unredacted modes', async t => {
   const hidden = 'sensitive-fake-private-field';
   const service = await fake(t, call => {
     if (call.method === 'POST' && call.path === '/api/v2/inventory') {
@@ -103,16 +104,24 @@ test('sequences native Bruno cases, captures synthetic IDs and reports repeated 
     'not-listed.bru': 'this must never execute',
   } }]);
   await writeFile(join(proof.root, 'trial.csv'), 'case,name\r\nfirst,"a, ""quoted"" case"\r\n');
-  const { rows, text } = await proof.run('result', {
+  const baseEnv = {
     PROOF_CATALOG2_URL: service.origin, PROOF_CONTEXT_GROUP2: 'sandbox', PROOF_CSV_DIR: proof.root,
     PROOF_CONTEXT_LABEL: 'synthetic secret', PROOF_TICKET: 'EXAMPLE-2',
-  });
-  assert.deepEqual(verdicts(rows), [['AC2', 'pass'], ['AC1', 'pass'], ['AC1', 'fail']]);
-  assert.match(rows[1].observed, /HTTP 200; all 2 checks matched.*Read created inventory/);
-  assert.match(rows[2].observed, /HTTP 404; checks 1 contradicted/);
-  assert.ok(!text.includes(hidden) && !text.includes('synthetic/item') && !text.includes('sandbox'));
-  assert.doesNotMatch(text, /Synthetic Secret|Private label|\/not-present/);
-  assert.deepEqual(service.calls.map(({ method }) => method), ['POST', 'GET', 'GET']);
+  };
+
+  const redacted = await proof.run('redacted', { ...baseEnv, PROOF_REDACT: '1' });
+  assert.deepEqual(verdicts(redacted.rows), [['AC2', 'pass'], ['AC1', 'pass'], ['AC1', 'fail']]);
+  assert.match(redacted.rows[1].observed, /HTTP 200; all 2 checks matched.*Read created inventory/);
+  assert.match(redacted.rows[2].observed, /HTTP 404; checks 1 contradicted/);
+  assert.ok(!redacted.text.includes(hidden) && !redacted.text.includes('synthetic/item') && !redacted.text.includes('sandbox'));
+  assert.doesNotMatch(redacted.text, /Synthetic Secret|Private label|\/not-present/);
+
+  const unredacted = await proof.run('unredacted', baseEnv);
+  assert.deepEqual(verdicts(unredacted.rows), [['AC2', 'pass'], ['AC1', 'pass'], ['AC1', 'fail']]);
+  assert.match(unredacted.rows[0].observed, /Synthetic Secret/);
+  assert.match(unredacted.rows[2].observed, /Private label \/not-present/);
+  assert.match(unredacted.rows[2].observed, /res\.status.*eq.*200.*404|404.*200/);
+  assert.deepEqual(service.calls.map(({ method }) => method), ['POST', 'GET', 'GET', 'POST', 'GET', 'GET']);
 });
 
 test('missing fixtures and unsupported or ambiguous requests are blocked, without running later requests', async t => {
@@ -183,9 +192,9 @@ test('concurrent invocations send runtime headers only to their selected origins
   } }]);
   const [before, after, missing] = await Promise.all([stack('before'), stack('after'), stack('missing')]);
   const results = await Promise.all([
-    proof.run('before', before.env), proof.run('after', after.env),
-    proof.run('missing', { ...missing.env, PROOF_API_HEADERS: '{}' }),
-    proof.run('invalid', { ...missing.env, PROOF_API_HEADERS: '{"PROOF_CATALOG2_URL":{"Host":"wrong.invalid"}}' }),
+    proof.run('before', { ...before.env, PROOF_REDACT: '1' }), proof.run('after', { ...after.env, PROOF_REDACT: '1' }),
+    proof.run('missing', { ...missing.env, PROOF_API_HEADERS: '{}', PROOF_REDACT: '1' }),
+    proof.run('invalid', { ...missing.env, PROOF_API_HEADERS: '{"PROOF_CATALOG2_URL":{"Host":"wrong.invalid"}}', PROOF_REDACT: '1' }),
   ]);
   for (const [i, result] of results.entries()) {
     const expected = i < 2 ? 'pass' : 'blocked';
@@ -198,6 +207,14 @@ test('concurrent invocations send runtime headers only to their selected origins
   }
   assert.deepEqual(missing.catalog.calls.map(({ path }) => path), ['/public', '/public']);
   assert.deepEqual(missing.accounts.calls, []);
+
+  // In default unredacted mode, explicit Authorization headers in .bru files are permitted.
+  const openService = await fake(t, ({ headers }) => ({ status: headers.authorization === 'Basic author-supplied' ? 200 : 401 }));
+  const openProof = await fixture(t, [{ path: 'author-header', auth: 'none', requests: { 'explicit.bru': { ac: 'AC1' } }, files: {
+    'explicit.bru': bru({ seq: 1, path: '/explicit', headers: 'Authorization: Basic author-supplied' }),
+  } }]);
+  const unredactedAuth = await openProof.run('unredacted-auth', { PROOF_CATALOG2_URL: openService.origin });
+  assert.deepEqual(verdicts(unredactedAuth.rows), [['AC1', 'pass']]);
 });
 
 test('structural body checks block before asserting or capturing unusable HTTP 200 responses', async t => {
@@ -232,7 +249,7 @@ test('structural body checks block before asserting or capturing unusable HTTP 2
       'use.bru': bru({ seq: 2, path: '/item/{{itemId}}' }),
     },
   }]);
-  const result = await proof.run('result', { PROOF_CATALOG2_URL: service.origin });
+  const result = await proof.run('result', { PROOF_CATALOG2_URL: service.origin, PROOF_REDACT: '1' });
   assert.deepEqual(verdicts(result.rows), [...checks.map(([, , outcome], i) => [ac(i), outcome]), [seedAc, 'blocked'], [consumerAc, 'blocked']]);
   assert.equal(service.calls.length, checks.length + 1);
   assert.doesNotMatch(result.text, /Sign in|bad JSON|ready/);
@@ -255,10 +272,15 @@ test('rejects non-local origins, /api/v2 origin suffixes, and cross-origin redir
   const prefixed = await proof.run('prefixed', { PROOF_CATALOG2_URL: `${service.origin}/api/v2` });
   assert.ok([...denied.rows, ...ordinaryHost.rows, ...prefixed.rows].every(({ status }) => status === 'blocked'));
   assert.deepEqual(service.calls, []);
-  const { rows, text } = await proof.run('result', { PROOF_CATALOG2_URL: service.origin });
-  assert.deepEqual(verdicts(rows), [['AC1', 'blocked'], ['AC2', 'blocked'], ['AC3', 'pass']]);
-  assert.ok(!text.includes('private-sensitive-path'));
-  assert.deepEqual(service.calls.map(({ path }) => path), ['/external', '/cross-origin', '/same-origin']);
+
+  const redacted = await proof.run('redacted', { PROOF_CATALOG2_URL: service.origin, PROOF_REDACT: '1' });
+  assert.deepEqual(verdicts(redacted.rows), [['AC1', 'blocked'], ['AC2', 'blocked'], ['AC3', 'pass']]);
+  assert.ok(!redacted.text.includes('private-sensitive-path'));
+
+  const unredacted = await proof.run('unredacted', { PROOF_CATALOG2_URL: service.origin });
+  assert.deepEqual(verdicts(unredacted.rows), [['AC1', 'blocked'], ['AC2', 'blocked'], ['AC3', 'pass']]);
+  assert.match(unredacted.rows[0].observed, /https:\/\/no-http-request\.invalid\/private-sensitive-path/);
+  assert.deepEqual(service.calls.map(({ path }) => path), ['/external', '/cross-origin', '/same-origin', '/external', '/cross-origin', '/same-origin']);
   assert.deepEqual(trap.calls, []);
 });
 
@@ -371,9 +393,216 @@ test('supports numeric inequalities, contains, regex matches, array-root and non
     },
   ]);
   const service = await fake(t, call => call.path === '/items'
-    ? { headers: { 'x-request-id': 'req-42' }, body: [{ id: 'it-9', count: 3 }] }
+    ? { headers: { 'x-request-id': 'req-42', 'set-cookie': 'session=synthetic-cookie' }, body: [{ id: 'it-9', count: 3 }] }
     : { body: { summary: 'order is active', tags: ['standard', 'priority'], code: 'ORD-108' } });
-  const { rows } = await proof.run('extended', { PROOF_CATALOG2_URL: service.origin });
-  assert.deepEqual(verdicts(rows), [['AC1', 'pass'], ['AC2', 'blocked'], ['AC3', 'blocked']]);
+
+  const redacted = await proof.run('redacted', { PROOF_CATALOG2_URL: service.origin, PROOF_REDACT: '1' });
+  assert.deepEqual(verdicts(redacted.rows), [['AC1', 'pass'], ['AC2', 'blocked'], ['AC3', 'blocked']]);
   assert.deepEqual(service.calls.map(c => c.path), ['/items', '/items/it-9?req=req-42']);
+
+  const unredacted = await proof.run('unredacted', { PROOF_CATALOG2_URL: service.origin });
+  assert.deepEqual(verdicts(unredacted.rows), [['AC1', 'pass'], ['AC2', 'pass'], ['AC3', 'blocked']]);
+});
+
+describe('validateApiChecks', () => {
+  test('validates proof.json, .bru syntax, unique meta.seq, AC IDs, and runtime auth in url mode', async t => {
+    const { validateApiChecks } = await import('./validate.mjs');
+    const makeDir = async (label, files) => {
+      const dir = await mkdtemp(join(tmpdir(), `api-validate-${label}-`));
+      t.after(() => rm(dir, { recursive: true, force: true }));
+      for (const [rel, content] of Object.entries(files)) {
+        const full = join(dir, rel);
+        await mkdir(join(full, '..'), { recursive: true });
+        await writeFile(full, content);
+      }
+      return dir;
+    };
+
+    const validDir = await makeDir('valid', {
+      'proof.json': JSON.stringify({ folders: [{ path: 'ok', auth: 'none', requests: { '01.bru': { ac: 'AC1' } } }] }),
+      'ok/01.bru': bru({ seq: 1, path: '/health' }),
+    });
+    const valid = await validateApiChecks(validDir, { acIds: new Set(['AC1']), urlMode: false, operatorEnv: {}, redact: false });
+    assert.deepEqual(valid.problems, []);
+    assert.deepEqual(valid.warnings, []);
+    assert.deepEqual([...valid.acs], ['AC1']);
+
+    const badManifestDir = await makeDir('bad-manifest', {
+      'proof.json': JSON.stringify({ folders: [{ path: 'broken', auth: 'invalid-auth', requests: { '01.bru': { ac: 'AC1' } } }] }),
+    });
+    const badManifest = await validateApiChecks(badManifestDir, { acIds: new Set(['AC1']), urlMode: false, operatorEnv: {}, redact: false });
+    assert.ok(badManifest.problems.length > 0);
+    assert.match(badManifest.problems.join('\n'), /proof\.json|broken|auth/i);
+
+    const badBruDir = await makeDir('bad-bru', {
+      'proof.json': JSON.stringify({ folders: [{ path: 'syntax', auth: 'none', requests: { 'bad.bru': { ac: 'AC1' } } }] }),
+      'syntax/bad.bru': bru({ seq: 1, path: '/bad', extra: 'script:pre-request {\n  console.log("no");\n}' }),
+    });
+    const badBru = await validateApiChecks(badBruDir, { acIds: new Set(['AC1']), urlMode: false, operatorEnv: {}, redact: false });
+    assert.ok(badBru.problems.length > 0);
+    assert.match(badBru.problems.join('\n'), /syntax\/bad\.bru/);
+
+    const dupSeqDir = await makeDir('dup-seq', {
+      'proof.json': JSON.stringify({ folders: [{ path: 'order', auth: 'none', requests: { 'a.bru': { ac: 'AC1' }, 'b.bru': { ac: 'AC2' } } }] }),
+      'order/a.bru': bru({ seq: 1, path: '/a' }),
+      'order/b.bru': bru({ seq: 1, path: '/b' }),
+    });
+    const dupSeq = await validateApiChecks(dupSeqDir, { acIds: new Set(['AC1', 'AC2']), urlMode: false, operatorEnv: {}, redact: false });
+    assert.ok(dupSeq.problems.length > 0);
+    assert.match(dupSeq.problems.join('\n'), /order/);
+    assert.match(dupSeq.problems.join('\n'), /seq/i);
+
+    const unknownAcDir = await makeDir('unknown-ac', {
+      'proof.json': JSON.stringify({ folders: [{ path: 'extra', auth: 'none', requests: { 'x.bru': { ac: 'AC99' } } }] }),
+      'extra/x.bru': bru({ seq: 1, path: '/x' }),
+    });
+    const unknownAc = await validateApiChecks(unknownAcDir, { acIds: new Set(['AC1']), urlMode: false, operatorEnv: {}, redact: false });
+    assert.ok(unknownAc.problems.length > 0);
+    assert.match(unknownAc.problems.join('\n'), /AC99/);
+    assert.match(unknownAc.problems.join('\n'), /extra\/x\.bru|extra/);
+
+    const runtimeAuthDir = await makeDir('runtime-auth', {
+      'proof.json': JSON.stringify({ folders: [{ path: 'secured', auth: 'runtime', requests: { '01.bru': { ac: 'AC1' } } }] }),
+      'secured/01.bru': bru({ seq: 1, path: '/private' }),
+    });
+    const runtimeAuth = await validateApiChecks(runtimeAuthDir, { acIds: new Set(['AC1']), urlMode: true, operatorEnv: {}, redact: false });
+    const runtimeAuthMessages = [...runtimeAuth.problems, ...runtimeAuth.warnings].join('\n');
+    assert.match(runtimeAuthMessages, /secured/);
+    assert.match(runtimeAuthMessages, /PROOF_API_HEADERS/);
+  });
+
+  test('CLI --plan and --check report API validation problems and exit 1 without starting a sandbox', async t => {
+    const ws = await mkdtemp(join(tmpdir(), 'api-cli-validate-'));
+    t.after(() => rm(ws, { recursive: true, force: true }));
+    const ticketDir = join(ws, '.proofs', 'TEST-API-VAL');
+    const apiDir = join(ticketDir, 'api', 'broken-folder');
+    await mkdir(apiDir, { recursive: true });
+    await writeFile(join(ticketDir, 'manifest.json'), JSON.stringify({
+      ticket: 'TEST-API-VAL',
+      title: 'API validation check',
+      acs: [{ id: 'AC1', claim: 'Valid endpoint' }],
+    }));
+    await writeFile(join(ticketDir, 'api', 'proof.json'), JSON.stringify({
+      folders: [{
+        path: 'broken-folder',
+        auth: 'runtime',
+        requests: {
+          '01.bru': { ac: 'AC1' },
+          '02.bru': { ac: 'AC99' },
+        },
+      }],
+    }));
+    await writeFile(join(apiDir, '01.bru'), bru({ seq: 1, path: '/one' }));
+    await writeFile(join(apiDir, '02.bru'), bru({ seq: 1, path: '/two' }));
+
+    const runCli = async extraArgs => {
+      try {
+        const res = await exec(process.execPath, [rootRunner, 'TEST-API-VAL', '--workspace', ws, '--only', 'api', ...extraArgs], {
+          env: { PATH: process.env.PATH, NODE_PATH: process.env.NODE_PATH },
+          timeout: 15_000,
+        });
+        return { code: 0, output: res.stdout + res.stderr };
+      } catch (err) {
+        return { code: err.code ?? 1, output: (err.stdout ?? '') + (err.stderr ?? '') };
+      }
+    };
+
+    const plan = await runCli(['--url', 'catalog2=http://127.0.0.1:1', '--plan']);
+    assert.equal(plan.code, 1);
+    assert.match(plan.output, /broken-folder/);
+    assert.match(plan.output, /AC99/);
+    assert.match(plan.output, /PROOF_API_HEADERS/);
+
+    const checkRes = await runCli(['--url', 'catalog2=http://127.0.0.1:1', '--check']);
+    assert.equal(checkRes.code, 1);
+    assert.match(checkRes.output, /broken-folder/);
+    assert.match(checkRes.output, /AC99/);
+  });
+});
+
+describe('richer failure diagnostics', () => {
+  test('logs assertion subject/operator/expected/actual, bodyStatus/bodyShape, capture failure, and PROOF_DEBUG pass snippets in api.log', async t => {
+    const service = await fake(t, call => {
+      if (call.path === '/count') return { status: 200, body: { count: 7 } };
+      if (call.path === '/status-500') return { status: 500, body: { error: 'db_down' } };
+      if (call.path === '/html-body') return { status: 200, headers: { 'content-type': 'text/html' }, raw: '<h1>Oops</h1>' };
+      if (call.path === '/seed-missing') return { status: 200, body: { other: 1 } };
+      if (call.path === '/debug-ok') {
+        return {
+          status: 200,
+          headers: { 'x-trace-id': 'trace-123', 'set-cookie': 'session=super-secret-cookie' },
+          body: { greeting: 'hello-debug-body' },
+        };
+      }
+      return { status: 404 };
+    });
+
+    const proof = await fixture(t, [
+      {
+        path: 'assertions', auth: 'none', requests: { '01-count.bru': { ac: 'AC1' } },
+        files: { '01-count.bru': bru({ seq: 1, path: '/count', assertions: 'res.status: eq 200\n  res.body.count: eq 42' }) },
+      },
+      {
+        path: 'body-status', auth: 'none', requests: { '01-status.bru': { ac: 'AC2' } },
+        files: { '01-status.bru': bru({ seq: 1, path: '/status-500', assertions: 'res.status: eq 200\n  res.body.id: isDefined' }) },
+      },
+      {
+        path: 'body-shape', auth: 'none', requests: { '01-shape.bru': { ac: 'AC3' } },
+        files: { '01-shape.bru': bru({ seq: 1, path: '/html-body', assertions: 'res.status: eq 200\n  res.body.id: isDefined' }) },
+      },
+      {
+        path: 'prereq-capture', auth: 'none',
+        requests: { '01-seed.bru': { role: 'prerequisite' }, '02-use.bru': { ac: 'AC4' } },
+        files: {
+          '01-seed.bru': bru({ seq: 1, path: '/seed-missing', assertions: 'res.status: eq 200', extra: 'vars:post-response {\n  itemId: res.body.missingField\n}' }),
+          '02-use.bru': bru({ seq: 2, path: '/items/{{itemId}}', assertions: 'res.status: eq 200' }),
+        },
+      },
+      {
+        path: 'debug-pass', auth: 'none', requests: { '01-ok.bru': { ac: 'AC5' } },
+        files: { '01-ok.bru': bru({ seq: 1, path: '/debug-ok', assertions: 'res.status: eq 200' }) },
+      },
+    ]);
+
+    const diagUnredacted = join(proof.root, 'run-unredacted', 'diag');
+    await mkdir(diagUnredacted, { recursive: true, mode: 0o700 });
+    const runUnredacted = await proof.run('run-unredacted', {
+      PROOF_CATALOG2_URL: service.origin,
+      PROOF_DIAGNOSTICS_DIR: diagUnredacted,
+      PROOF_DEBUG: '1',
+    });
+    assert.deepEqual(verdicts(runUnredacted.rows), [
+      ['AC1', 'fail'], ['AC2', 'blocked'], ['AC3', 'blocked'], ['AC4', 'blocked'], ['AC5', 'pass'],
+    ]);
+    const logUnredacted = await readFile(join(diagUnredacted, 'api.log'), 'utf8');
+    assert.match(logUnredacted, /\[assertions\/01-count\.bru\] fail:/);
+    assert.match(logUnredacted, /res\.body\.count/);
+    assert.match(logUnredacted, /\beq\b/);
+    assert.match(logUnredacted, /42/);
+    assert.match(logUnredacted, /7/);
+    assert.match(logUnredacted, /\[body-status\/01-status\.bru\] blocked:/);
+    assert.match(logUnredacted, /500/);
+    assert.match(logUnredacted, /200/);
+    assert.match(logUnredacted, /\[body-shape\/01-shape\.bru\] blocked:/);
+    assert.match(logUnredacted, /text\/html|object/i);
+    assert.match(logUnredacted, /\[prereq-capture\/01-seed\.bru\]/);
+    assert.match(logUnredacted, /itemId/);
+    assert.match(logUnredacted, /\[debug-pass\/01-ok\.bru\]/);
+    assert.match(logUnredacted, /hello-debug-body/);
+
+    const diagRedacted = join(proof.root, 'run-redacted', 'diag');
+    await mkdir(diagRedacted, { recursive: true, mode: 0o700 });
+    await proof.run('run-redacted', {
+      PROOF_CATALOG2_URL: service.origin,
+      PROOF_DIAGNOSTICS_DIR: diagRedacted,
+      PROOF_DEBUG: '1',
+      PROOF_REDACT: '1',
+      PROOF_ACS: 'AC5',
+    });
+    const logRedacted = await readFile(join(diagRedacted, 'api.log'), 'utf8');
+    assert.match(logRedacted, /\[debug-pass\/01-ok\.bru\]/);
+    assert.match(logRedacted, /200/);
+    assert.match(logRedacted, /hello-debug-body/);
+    assert.ok(!logRedacted.includes('super-secret-cookie'));
+  });
 });

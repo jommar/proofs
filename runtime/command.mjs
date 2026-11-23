@@ -60,11 +60,31 @@ function freePort() {
   });
 }
 
+function createTail(limit = 2000) {
+  let text = '';
+  return {
+    push(chunk) {
+      text += chunk.toString('utf8');
+      if (text.length > limit) text = text.slice(-limit);
+    },
+    value() { return text.trim(); },
+  };
+}
+
 // Run `sh -c command` in its own process group so a timeout or cancel stops its children too.
-function exec(command, { cwd, env, signal, timeoutMs = STEP_TIMEOUT_MS, log }) {
+function exec(command, { cwd, env, signal, timeoutMs = STEP_TIMEOUT_MS, log, redact = false }) {
   return new Promise((resolve, reject) => {
     signal.throwIfAborted();
-    const child = spawn('sh', ['-c', command], { cwd, env, detached: true, stdio: ['ignore', log, log] });
+    const child = spawn('sh', ['-c', command], { cwd, env, detached: true, stdio: redact ? ['ignore', log, log] : ['ignore', 'pipe', 'pipe'] });
+    const tail = createTail();
+    if (!redact) {
+      for (const stream of [child.stdout, child.stderr]) {
+        stream.on('data', chunk => {
+          tail.push(chunk);
+          if (!log.writableEnded) log.write(chunk);
+        });
+      }
+    }
     const stop = () => { try { process.kill(-child.pid, 'SIGKILL'); } catch { /* already gone */ } };
     const timer = setTimeout(stop, timeoutMs);
     signal.addEventListener('abort', stop, { once: true });
@@ -74,7 +94,11 @@ function exec(command, { cwd, env, signal, timeoutMs = STEP_TIMEOUT_MS, log }) {
       signal.removeEventListener('abort', stop);
       if (signal.aborted) reject(signal.reason);
       else if (code === 0) resolve();
-      else reject(safe(`exited with code ${code}`));
+      else if (redact) reject(safe(`exited with code ${code}`));
+      else {
+        const output = tail.value();
+        reject(safe(`exited with code ${code}; command: ${command}${output ? `; output: ${output}` : ''}`));
+      }
     });
   });
 }
@@ -114,20 +138,37 @@ function exportCommit(repo, sha, src, { cwd, env, signal, log }) {
   });
 }
 
-async function waitReady(url, child, signal, timeoutMs, getSpawnError = () => undefined) {
+async function waitReady(url, child, signal, timeoutMs, { getSpawnError = () => undefined, getOutput = () => '', closed = Promise.resolve(), redact = false } = {}) {
   const deadline = Date.now() + timeoutMs;
+  let lastStatus;
+  let lastError;
   while (Date.now() < deadline) {
     signal.throwIfAborted();
-    if (getSpawnError()) fail('could not start process');
-    if (child.exitCode !== null) fail(`exited with code ${child.exitCode} before it became ready`);
+    if (getSpawnError()) {
+      const err = getSpawnError();
+      fail(redact ? 'could not start process' : `could not start process: ${err.message || err.code || String(err)}`);
+    }
+    if (child.exitCode !== null) {
+      if (redact) fail(`exited with code ${child.exitCode} before it became ready`);
+      await Promise.race([closed, sleep(100)]);
+      const output = getOutput();
+      fail(`exited with code ${child.exitCode} before it became ready${output ? `; output: ${output}` : ''}`);
+    }
     try {
       // Any HTTP answer below 500 means the server is listening; a 401 or 404 is fine.
       const response = await fetch(url, { redirect: 'manual', signal: AbortSignal.timeout(2000) });
       if (response.status < 500) return;
-    } catch { /* not listening yet */ }
+      lastStatus = response.status;
+      lastError = undefined;
+    } catch (err) {
+      lastError = err?.cause?.code || err?.message || String(err);
+    }
     await sleep(250, undefined, { signal });
   }
-  fail(`did not answer ${url.replace(/^https?:\/\/[^/]+/, '')} within ${Math.round(timeoutMs / 1000)}s`);
+  if (redact) fail(`did not answer ${url.replace(/^https?:\/\/[^/]+/, '')} within ${Math.round(timeoutMs / 1000)}s`);
+  const detail = lastStatus ? ` (last HTTP ${lastStatus})` : lastError ? ` (${lastError})` : '';
+  const output = getOutput();
+  fail(`did not answer ${url} within ${Math.round(timeoutMs / 1000)}s${detail}${output ? `; output: ${output}` : ''}`);
 }
 
 // Plan-time check of the manifest's runtimeOptions, so a bad or missing services block fails before a run.
@@ -150,7 +191,7 @@ export async function preflight({ options, commits = {}, env = process.env }) {
   return { problems, warnings };
 }
 
-export async function startSandbox({ id, dir, workspace, commits, options, env: operatorEnv = process.env, signal }) {
+export async function startSandbox({ id, dir, workspace, commits, options, env: operatorEnv = process.env, signal, redact = false }) {
   const config = parseOptions(options);
   const slug = id.replace(/[^A-Za-z0-9]/g, '_');
   const base = Object.fromEntries(['PATH', 'HOME', 'LANG', 'LC_ALL', ...config.passEnv]
@@ -183,7 +224,7 @@ export async function startSandbox({ id, dir, workspace, commits, options, env: 
     const vars = { dir, id, slug, workspace };
     const errors = [];
     for (const command of config.teardown) {
-      try { await exec(fill(command, vars), { cwd: dir, env: base, signal: new AbortController().signal, log }); } catch (error) { errors.push(error); }
+      try { await exec(fill(command, vars), { cwd: dir, env: base, signal: new AbortController().signal, log, redact }); } catch (error) { errors.push(error); }
     }
     await new Promise(resolve => log.end(resolve));
     if (errors.length) throw new AggregateError(errors, 'Teardown failed.');
@@ -195,7 +236,8 @@ export async function startSandbox({ id, dir, workspace, commits, options, env: 
       const step = async (label, work) => {
         try { return await work(); } catch (error) {
           if (signal.aborted) throw error;
-          throw safe(`${name}: ${label} failed${error.proofSafe ? ` (${error.message})` : ''}`);
+          if (redact) throw safe(`${name}: ${label} failed${error.proofSafe ? ` (${error.message})` : ''}`);
+          throw safe(`${name}: ${label} failed${error?.message ? ` (${error.message})` : ''}`);
         }
       };
       const app = service.app ?? name;
@@ -219,20 +261,35 @@ export async function startSandbox({ id, dir, workspace, commits, options, env: 
         env[key] = fill(value, vars);
       }
       for (const [index, command] of list(service.setup).entries()) {
-        await step(`setup command ${index + 1}`, () => exec(fill(command, vars), { cwd: src, env, signal, log }));
+        await step(`setup command ${index + 1}`, () => exec(fill(command, vars), { cwd: src, env, signal, log, redact }));
       }
-      const child = spawn('sh', ['-c', fill(service.start, vars)], { cwd: src, env, detached: true, stdio: ['ignore', log, log] });
+      const child = spawn('sh', ['-c', fill(service.start, vars)], { cwd: src, env, detached: true, stdio: redact ? ['ignore', log, log] : ['ignore', 'pipe', 'pipe'] });
+      const tail = createTail();
+      if (!redact) {
+        for (const stream of [child.stdout, child.stderr]) {
+          stream.on('data', chunk => {
+            tail.push(chunk);
+            if (!log.writableEnded) log.write(chunk);
+          });
+        }
+      }
+      const closed = new Promise(resolve => child.once('close', resolve));
       let spawnError;
       child.once('error', err => { spawnError = err; });
       started.push(child);
-      await step('start', () => waitReady(`${urls[name]}${service.ready ?? '/'}`, child, signal, (service.readySeconds ?? READY_TIMEOUT_MS / 1000) * 1000, () => spawnError));
+      await step('start', () => waitReady(`${urls[name]}${service.ready ?? '/'}`, child, signal, (service.readySeconds ?? READY_TIMEOUT_MS / 1000) * 1000, {
+        getSpawnError: () => spawnError, getOutput: () => tail.value(), closed, redact,
+      }));
     }
   } catch (error) {
     let closeError;
     await close().catch(err => { closeError = err; });
     if (closeError) {
-      const combined = new AggregateError([error, closeError], error?.proofSafe ? error.message : 'Startup and rollback failed.');
-      if (error?.proofSafe) combined.proofSafe = true;
+      const msg = redact
+        ? (error?.proofSafe ? error.message : 'Startup and rollback failed.')
+        : (error?.message || 'Startup and rollback failed.');
+      const combined = new AggregateError([error, closeError], msg);
+      if (error?.proofSafe || !redact) combined.proofSafe = true;
       throw combined;
     }
     throw error;

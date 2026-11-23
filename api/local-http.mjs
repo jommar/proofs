@@ -8,7 +8,7 @@ const jsonDecoder = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
 
 // Local runs connect directly to loopback, without DNS/proxy discovery; preserve Host and TLS SNI.
 // Target runs (--url) use normal DNS and verified TLS, and only for the origins the operator named.
-export async function exchange(url, { method = 'GET', headers = {}, body } = {}) {
+export async function exchange(url, { method = 'GET', headers = {}, body, redact = false } = {}) {
   const target = targetMode();
   const address = loopbackAddress(url.hostname);
   if ((!address && !target) || !['http:', 'https:'].includes(url.protocol) || url.username || url.password) {
@@ -30,11 +30,15 @@ export async function exchange(url, { method = 'GET', headers = {}, body } = {})
     }, (response) => {
       const { statusCode: status, headers } = response;
       if (status >= 300 && status < 400 && headers.location) {
+        let safe = false;
         try {
           const target = new URL(headers.location, url);
-          if (target.origin !== url.origin || target.username || target.password) throw new Error();
-        } catch {
-          reject(new Error('Unsafe redirect'));
+          safe = target.origin === url.origin && !target.username && !target.password;
+        } catch { /* invalid redirect URL */ }
+        if (!safe) {
+          const error = new Error(redact ? 'Unsafe redirect' : `Unsafe redirect to ${headers.location}`);
+          error.code = 'UNSAFE_REDIRECT';
+          reject(error);
           response.destroy();
           return;
         }

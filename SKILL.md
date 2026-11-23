@@ -46,9 +46,7 @@ in the README). Dev tools (dev servers, build caches, seeding scripts, test-supp
 From the directory your paths are relative to (or pass `--workspace <path>`). `node proofs/run.mjs --help` lists the
 flags, examples, and every ticket folder with the `--worktree <app>=<dir>` names its manifest expects.
 
-1. **Plan:** `node proofs/run.mjs <ID> <target> --plan` starts nothing, fails early on a bad manifest and lists every
-   `Problem:` and `Warning:` at once (logins, required profile fields, source qualification, dirty checkouts, links).
-   Fix all problems before going on.
+1. **Plan:** `node proofs/run.mjs <ID> <target> --plan` starts nothing, fails early on a bad manifest, statically validates `bdd/` specs (unknown `@AC` tags, multi-`@AC` tests) and `api/` checks (`proof.json`, `.bru` parsing, unique `meta.seq`, AC IDs, `auth: "runtime"` in `--url` mode), warns on uncovered applicable ACs, and lists every `Problem:` and `Warning:` at once (logins, required profile fields, source qualification, dirty checkouts, links). Fix all problems before going on.
 2. **Check:** same command with `--check` prints `ready`, `ready with warnings` or `NOT READY — <causes>`, to tell a
    broken environment from a failing AC. `HTTP 401/403` means reachable but not logged in; the login is not verified.
 3. **Run:** drop the flag, then read `.proofs-out/<ID>/<run-id>/report.md`. While it runs, `.proofs-out/dashboard.html`
@@ -67,13 +65,14 @@ Targets and flags:
 - `--source <name>`: pick a named data source for a local run. Read the `Source qualification` lines of `--plan`
   first and choose one that qualifies instead of trying sources one by one.
 
-- `--worktree [app=]<dir>`: test one local checkout (its committed `HEAD`). Run it on the base and again on the feature branch, then compare. An AC that fails on base and passes on the feature is the good result; a pass on the base is valid, so do not manufacture a regression.
+- `--worktree [app=]<dir>`: test one local checkout (its committed `HEAD`). Run it on the base and again on the feature branch, then compare. An AC that fails on base and passes on the feature is the good result; a pass on the base is valid, so do not manufacture a regression. `--context key=value` also works in `--worktree` mode (precedence: `runtimeOptions.context` < `profile.context` defaults < CLI `--context`).
 - `--url [name=]<origin>`: test a running environment; nothing is started. `--context key=value` passes check inputs (such as a dummy tenant) and `--branch <label>` only labels the report.
 - `--login <userVar>,<passVar>`: names the environment variables holding the login, never the values. They are read from the shell, then `<workspace>/.env`. Never print them.
 - `--only bdd|api` limits adapters. An empty `bdd/` or `api/` folder is skipped with a `Warning:` (its ACs stay Uncovered), so `--only` is not needed to step around it. `--runtime <file>` uses a custom runtime.
 - `--serve` keeps a local `--worktree` sandbox running until `Ctrl-C` and prints the matching `--url` iterate command so you can fix and re-run checks without restarting services.
 - `--ac AC1,AC3` runs only the listed ACs and marks unselected ACs as `Skipped — filtered out by --ac` (partial run; never treat as full ticket proof).
-- `--debug` retains private `0o600` diagnostics (`<run-dir>/diagnostics/`: `service.log`, `bdd/playwright.log`, `bdd/bdd-failures.json`, `bdd/stdio.log`, `api/api.log`, `api/stdio.log`, plus Playwright failure traces/screenshots under `bdd/playwright/`) even on a passing run. Any failing or blocked run (including a failed `--check`) automatically retains non-empty log diagnostics there while keeping `report.md` strictly redacted; Playwright traces and screenshots are captured on failure only when `--debug` is set.
+- `--debug` captures Playwright failure traces/screenshots under `diagnostics/bdd/playwright/` and logs passing HTTP requests (status, headers, body snippet) into `diagnostics/api/api.log` (and under `--redact`, keeps `0o600` diagnostics on passing runs too).
+- `--redact` restores strict redaction (propagated as `PROOF_REDACT=1` to adapters): scrubs secrets, enforces `proofSafe`-only errors and typed facts, masks commands, writes secret-free `ledger.json` (`0o644` when all entries are redacted), and omits `diagnostics/` from `dashboard.html`. By default, runs are **unredacted** for local debugging (`ledger.json` is written `0o600` and text `diagnostics/` are embedded in `dashboard.html`).
 
 ## Compare a feature branch with its base
 
@@ -121,7 +120,10 @@ Report each AC as **Pass**, **Fail**, **Blocked** (a fixture, login or response 
 **Skipped** (filtered out by `--ac`), **Not applicable here** (the target lacks a capability, denies writes, or the run
 used another persona), or **Uncovered** (no check). Across targets, run `node proofs/run.mjs <ID> --summary`: it reads
 the ticket's durable `ledger.json` and prints the AC x target matrix (Before/After for base and feature) and a
-ticket comment with `Not verified on <target>` lines. Paste that, do not rebuild it by hand. It merges every recorded
+ticket comment with `Not verified on <target>` lines. An AC whose required persona never ran on a target renders
+`Not run (<persona>)` with a warning instead of `N/A`. When `ledger.json` holds more than two local commit sets,
+`--summary` compares the oldest ancestor to the newest and warns about omitted sets (pass `--before <sha>` and/or
+`--after <sha>` to select specific commits). Paste that, do not rebuild it by hand. It merges every recorded
 run, not just this session's: check the run dates and short ids on each column line (and any `different UTC dates`
 line) against the runs you made. State which ACs have no checks; never call a ticket
 proven on partial coverage. A report is evidence only for the run that produced it (including its `Duration:` phase
@@ -150,5 +152,5 @@ If your agent runtime has subagents, split the independent work and keep the jud
 
 Checks that create or change data must declare `"writes": true`; they then run only where the target profile
 allows writes (local profiles do by default). The guard skips whole ACs; steps are trusted code, so an undeclared write
-still writes. Use only a dummy tenant the user names; never a real customer's. A data source is only ever read. Keep credentials out of manifests, reports, commits and messages. Stop any sandbox you start, and confirm
+still writes. Use only a dummy tenant the user names; never a real customer's. A data source is only ever read. Keep credentials out of manifests, commits and messages — and pass `--redact` whenever generating reports, ledgers, or dashboards meant to be shared externally or tracked in Git. Stop any sandbox you start, and confirm
 no scratch databases or processes remain.
