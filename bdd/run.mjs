@@ -101,7 +101,7 @@ async function main() {
       PROOF_RUN_DIR: scratch,
       PLAYWRIGHT_BROWSERS_PATH: process.env.PLAYWRIGHT_BROWSERS_PATH ?? join(homedir(), '.cache', 'ms-playwright'),
       PROOF_BDD_EVIDENCE: join(scratch, 'evidence.json'),
-      ...(diagDir ? { PROOF_DIAGNOSTICS_DIR: diagDir } : {}),
+      ...(diagDir ? { PROOF_DIAGNOSTICS_DIR: diagDir, PROOF_SCREENSHOTS_DIR: join(diagDir, 'screenshots') } : {}),
       ...(debug ? { PROOF_DEBUG: '1' } : {}),
       ...(redact ? { PROOF_REDACT: '1' } : {}),
     });

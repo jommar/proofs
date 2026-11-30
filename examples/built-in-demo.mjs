@@ -8,10 +8,10 @@
 //   node examples/built-in-demo.mjs
 import assert from 'node:assert/strict';
 import { execFile, execFileSync, spawn } from 'node:child_process';
-import { cp, mkdir, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises';
+import { access, cp, mkdir, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:net';
 import { networkInterfaces, tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 
@@ -47,7 +47,7 @@ async function proof(...target) {
   const report = await readFile(reportPath, 'utf8');
   const results = Object.fromEntries(['AC1', 'AC2'].map(id => [id, report.split('\n').find(line => line.startsWith(`| ${id} — `)).split('|')[2].trim()]));
   for (const [id, result] of Object.entries(results)) assert.match(stderr, new RegExp(`^${id} ${result.split(' — ')[0]}$`, 'm'), `${id}'s console line matches the report`);
-  return { report, results };
+  return { report, results, runDir: dirname(reportPath) };
 }
 
 const freePort = () => new Promise((resolve, reject) => {
@@ -73,6 +73,10 @@ try {
     ],
     runtimeOptions: { services: { app: { app: 'inventory', start: 'node server.mjs' } } },
   }, null, 2));
+  // A profile for the running copy whose publicScreenshots rule matches its (demo) tenant.
+  await writeFile(join(workspace, '.proofs', 'targets.json'), JSON.stringify({ targets: {
+    served: { urls: { app: null }, context: { tenant: 'demo-store' }, publicScreenshots: { tenant: '^demo-' } },
+  } }, null, 2));
 
   const onBase = await proof('--worktree', base);
   console.log(onBase.report.trimEnd());
@@ -83,6 +87,10 @@ try {
   console.log(`\n${onFeature.report.split('\n').filter(line => /^(Mode|- |\| AC)/.test(line)).join('\n')}`);
   for (const [id, result] of Object.entries(onFeature.results)) assert.ok(result.startsWith('Pass'), `${id} should pass on the feature checkout: ${result}`);
   console.log('\nVerified: both ACs pass on the feature checkout, with the same checks and the built-in runtime.');
+  // No target profile, so no publicScreenshots rule: the browser check's screenshot stays private.
+  await access(join(onFeature.runDir, 'diagnostics', 'screenshots', 'AC1.png'));
+  assert.match(onFeature.report, /## Screenshots\n\n- 1 kept privately in `diagnostics\/screenshots\/`/);
+  console.log('Verified: without a publicScreenshots rule the AC1 screenshot is kept in private diagnostics.');
 
   // Serve the feature build ourselves and point the checks at its (non-loopback, when available) address.
   const lan = Object.values(networkInterfaces()).flat().find(entry => entry && entry.family === 'IPv4' && !entry.internal)?.address;
@@ -91,10 +99,13 @@ try {
   const served = spawn(process.execPath, ['server.mjs'], { cwd: feature, env: { PATH: process.env.PATH, PORT: String(port), HOST: '0.0.0.0' }, stdio: 'ignore' });
   try {
     for (let i = 0; i < 40 && !(await fetch(`http://${host}:${port}/api/item`).then(response => response.ok, () => false)); i++) await new Promise(resolve => setTimeout(resolve, 100));
-    const onUrl = await proof('--url', `app=http://${host}:${port}`);
+    const onUrl = await proof('--target', 'served', '--url', `app=http://${host}:${port}`);
     console.log(`\n${onUrl.report.split('\n').filter(line => /^(Mode|- |\| AC)/.test(line)).join('\n')}`);
     for (const [id, result] of Object.entries(onUrl.results)) assert.ok(result.startsWith('Pass'), `${id} should pass against the running environment: ${result}`);
     console.log(`\nVerified: the same checks pass against a running URL (${lan ? 'non-loopback address' : 'loopback; no network interface found'}).`);
+    await access(join(onUrl.runDir, 'screenshots', 'AC1.png'));
+    assert.match(onUrl.report, /- AC1: \[AC1\.png\]\(screenshots\/AC1\.png\)/);
+    console.log('Verified: the profile\'s publicScreenshots rule matched, so the AC1 screenshot sits beside report.md and is linked.');
   } finally {
     served.kill('SIGTERM');
   }

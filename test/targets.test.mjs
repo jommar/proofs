@@ -544,3 +544,19 @@ test('--summary handles more than two local commit sets and supports --before an
   assert.match(explicit.summary, new RegExp(`- local after: app@${v2Sha.slice(0, 7)}`));
   assert.match(explicit.summary, /\| AC1 — Plain claim \| Pass \| Pass \| Holds/);
 });
+
+test('publicScreenshots validates its patterns and matches every named context key or the source', async () => {
+  const { validateProfile, screenshotsArePublic } = await import('../lib/targets.mjs');
+  const rule = validateProfile('dev', { publicScreenshots: { tenant: '^demo' } }).publicScreenshots;
+  assert.deepEqual(rule, { tenant: '^demo' });
+  assert.equal(validateProfile('dev', {}).publicScreenshots, null);
+  for (const bad of [{}, { tenant: '(' }, { tenant: 3 }, 'x']) {
+    assert.throws(() => validateProfile('dev', { publicScreenshots: bad }), /publicScreenshots/);
+  }
+  assert.equal(screenshotsArePublic(rule, { context: { tenant: 'demoschool' } }), true);
+  assert.equal(screenshotsArePublic(rule, { context: { tenant: 'realdistrict' } }), false);
+  assert.equal(screenshotsArePublic(rule, { context: {} }), false);
+  assert.equal(screenshotsArePublic(null, { context: { tenant: 'demoschool' } }), false);
+  assert.equal(screenshotsArePublic({ source: '^demo-' }, { source: 'demo-a' }), true);
+  assert.equal(screenshotsArePublic({ source: '^demo-' }, { source: null }), false);
+});

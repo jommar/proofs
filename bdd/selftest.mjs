@@ -367,4 +367,25 @@ test('Plain-HTTP loopback proof.fetch reaches an allowed origin @AC15', async ({
   const bddDiag = JSON.parse(await readFile(join(diagDir, 'bdd-failures.json'), 'utf8'));
   assert.equal(bddDiag.entries.length, 1);
   assert.deepEqual(bddDiag.entries[0].tags, ['@AC3']);
+
+  // A scenario that used a page leaves one screenshot per AC in the private diagnostics; one without a page leaves none.
+  const shotDiag = join(scratch, 'shot-diag');
+  await mkdir(shotDiag, { recursive: true, mode: 0o700 });
+  await exec(process.execPath, [runner, ticket], { env: {
+    ...process.env,
+    PROOF_REDACT: '1',
+    PROOF_RUN_DIR: scratch,
+    PROOF_RESULTS: join(scratch, 'shots.ndjson'),
+    PROOF_DIAGNOSTICS_DIR: shotDiag,
+    PROOF_ACS: 'AC1,AC3',
+    PROOF_CSV_DIR: root,
+    PROOF_SIDE: 'shots',
+    PROOF_TICKET: 'TEST',
+    PROOF_CONTEXT_REGION2: 'synthetic-zone',
+    PROOF_PASSWORD: 'fake-proof-secret',
+    PROOF_IDENTITY2_URL: identity,
+    PROOF_STOREFRONT_URL: origin,
+    PROOF_HTTP_URL: `http://127.0.0.1:${httpPort}`,
+  } });
+  assert.deepEqual(await readdir(join(shotDiag, 'screenshots')), ['AC1.png']);
 });

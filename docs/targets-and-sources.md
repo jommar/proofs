@@ -87,6 +87,7 @@ A target profile file (`.proofs/targets.json`) defines each environment once so 
 | `sources` | Map of named read-only data sources (`kind`, `host`, `port`, `database`, `user`, plus `passwordEnv` or `passwordCommand`, and optional `description`). |
 | `defaultSource` | Default key in `sources` when neither `--source` nor a raw `sourceEnv` value is set. |
 | `version` | `{ "url": "<originName>", "path": "/version", "field": "commit" }` (`field` optional) to record the served build and support `--expect-commit <sha>`. |
+| `publicScreenshots` | Map of context keys (or `"source"`, the local data source name) to regular expressions, e.g. `{ "tenant": "^demo" }`. When every named key matches the run, browser screenshots are written beside `report.md` and linked from it; otherwise (or without this field) they stay in the private `diagnostics/screenshots/`. Name only test or demo tenants here: a screenshot shows whatever data the page shows. |
 
 Explicit CLI flags (`--url`, `--context`, `--login`, `--insecure-tls`, `--persona`, `--source`) always override the profile. `--context` works in both `--url` and `--worktree` modes; `--branch` and `--insecure-tls` apply only in `--url` mode and are rejected with `--worktree`.
 

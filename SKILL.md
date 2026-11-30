@@ -38,7 +38,7 @@ In `.proofs/<ID>/`: `bdd/` Playwright specs (`*.spec.{mjs,js,ts}`, see [`bdd/REA
 requests (`proof.json` and `.bru` files, see [`api/README.md`](api/README.md)) for HTTP behavior, `fixtures/` synthetic CSVs. Tag each test with its AC (`{ tag: '@AC1' }`). When a
 precondition is missing, block instead of failing: `proof.block('reason')`, where the reason starts with a lowercase letter (`a-z`), followed by lowercase letters,
 digits and underscores, at most 48 characters, with no credential text (anything else is shown as
-`unmet_prerequisite`). For `--worktree` runs, add `runtimeOptions.services` to the manifest (see "Built-in runtime"
+`unmet_prerequisite`). While a browser check's evidence is on screen, before any save, submit or close that changes it, `await proof.screenshot(locator, { mask: [...] })` saves the element the AC is about (masking personal data); without it the final page viewport is kept. For `--worktree` runs, add `runtimeOptions.services` to the manifest (see "Built-in runtime"
 in the README). Dev tools (dev servers, build caches, seeding scripts, test-support endpoints, browser DevTools, or `page.route(...)` stubs for unrelated third-party requests) are allowed to keep setup and testing fast, as long as the check still exercises the real behavior claimed by the AC. Never put credentials or customer data in a manifest, check or fixture.
 
 ## Step 3: run it

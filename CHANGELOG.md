@@ -2,6 +2,13 @@
 
 All notable changes to `proofs` are documented in this file.
 
+## 2026-11-30
+
+### Added
+- **Per-AC browser screenshots:** `proof.screenshot(locator, { mask })` in `bdd/fixtures.mjs` saves the element an AC is about (masked locators blacked out); a test that takes none keeps the final viewport of the page it used, after waiting up to 5 seconds for its network to go idle so a reload is not captured mid-load. Screenshots always start in the adapter's private diagnostics.
+- **`publicScreenshots` target profile field:** maps context keys (or `"source"`) to patterns; when all match, `run.mjs` moves the run's screenshots to `<run-dir>/screenshots/` and `report.md` links them. Otherwise they are kept in `diagnostics/screenshots/`, even on a passing `--redact` run, and the report only counts them.
+- **Run output layout** documented in `README.md` ("Run output").
+
 ## 2026-11-23
 
 ### Changed

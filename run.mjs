@@ -16,6 +16,7 @@ import { summarize } from './lib/summary.mjs';
 import { localOrigin, proofContextKey, proofUrlKey } from './lib/origins.mjs';
 import { startProgress } from './lib/progress.mjs';
 import { describeProgress, describeRun, recordRun } from './lib/runs.mjs';
+import { screenshotsArePublic } from './lib/targets.mjs';
 import { readProofInputs, stageProofInputs, unlockProofInputs } from './lib/snapshot.mjs';
 
 const CREDENTIAL_KEYS = ['PROOF_USERNAME', 'PROOF_PASSWORD'];
@@ -249,6 +250,23 @@ async function collectDiagnostics(scratch, runDir, side = 'run') {
   const checksDiag = join(scratch, side, 'checks', 'diagnostics');
   if (await copyNonEmptyDiagnostics(checksDiag, diagDest)) copied = true;
   return copied ? diagDest : undefined;
+}
+
+// Moves the browser adapter's screenshots out of scratch: beside report.md when the target's publicScreenshots
+// rule matches this run, otherwise into the private diagnostics (kept even on a passing --redact run).
+async function collectScreenshots(scratch, runDir, input, context) {
+  const src = join(scratch, 'run', 'checks', 'diagnostics', 'bdd', 'screenshots');
+  const names = (await readdir(src).catch(() => [])).filter(name => /^AC[1-9]\d*(?:-\d+)?\.png$/.test(name)).sort();
+  if (!names.length) return null;
+  const isPublic = screenshotsArePublic(input.publicScreenshots, { context, source: input.source?.name ?? null });
+  const dir = isPublic ? 'screenshots' : join('diagnostics', 'screenshots');
+  await mkdir(join(runDir, dir), { recursive: true, mode: 0o700 });
+  for (const name of names) {
+    await copyFile(join(src, name), join(runDir, dir, name));
+    await chmod(join(runDir, dir, name), 0o600);
+  }
+  await rm(src, { recursive: true, force: true });
+  return { public: isPublic, dir, files: names.map(name => ({ ac: name.replace(/(?:-\d+)?\.png$/, ''), name })) };
 }
 
 async function cleanupScratch(scratch, phases) {
@@ -606,6 +624,7 @@ async function runInputs(input, args, {
     };
   }
 
+  input.screenshots = await collectScreenshots(scratch, runDir, input, phases.run.context ?? input.context ?? {}).catch(() => null);
   let { report, exitCode, statuses } = makeReport(input, id, phases);
   let diagnosticsDir;
   if (!input.redact || exitCode !== 0 || input.debug || phases.run.issues.length > 0) {

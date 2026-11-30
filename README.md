@@ -109,7 +109,7 @@ node proofs/run.mjs TEAM-42 --url web=https://dev.example.com --url api=https://
 
 ## Target profiles
 
-A tracked, secret-free `.proofs/targets.json` file names each environment once so `--target <name>` supplies origins (`urls`), non-secret `context` (both `--url` and `--worktree` modes), `insecureTls` (`--url` mode only), `login` and `personas` variable names, `capabilities` (including `writes`), local data `sources`, and an optional `version` endpoint for `--expect-commit <sha>`. Unknown fields are rejected so a secret cannot slip in, and explicit CLI flags override profile values. See [`docs/targets-and-sources.md`](docs/targets-and-sources.md) for the full schema, multi-environment example, and rules.
+A tracked, secret-free `.proofs/targets.json` file names each environment once so `--target <name>` supplies origins (`urls`), non-secret `context` (both `--url` and `--worktree` modes), `insecureTls` (`--url` mode only), `login` and `personas` variable names, `capabilities` (including `writes`), local data `sources`, an optional `version` endpoint for `--expect-commit <sha>`, and an optional `publicScreenshots` rule (which runs may keep screenshots beside the report). Unknown fields are rejected so a secret cannot slip in, and explicit CLI flags override profile values. See [`docs/targets-and-sources.md`](docs/targets-and-sources.md) for the full schema, multi-environment example, and rules.
 
 ## Capabilities, writes and personas
 
@@ -203,6 +203,22 @@ It returns `PROOF_<SERVICE>_URL` for each service, so name a service `app` to ge
 When a project needs more than commands (a database snapshot, a build cache, or a container stack), supply a trusted local ESM module with `--runtime`, `PROOFS_RUNTIME` or `.proofs-runtime/runtime.mjs`. A manifest never selects code. Export `startSandbox` (required, returning `{ env, close }` with loopback `PROOF_<NAME>_URL` origins) and optional `preflight` and `captureDataset` hooks. See [`docs/custom-runtime.md`](docs/custom-runtime.md) for the complete ESM template, return `env` rules, rollback pattern, and `proofSafe` error handling.
 
 **Trust boundary:** the runtime and the authored browser steps run as your OS user. Review them first; this is not a sandbox. The harness restricts the adapters' HTTP destinations and the environment it passes them. Your runtime must keep its listeners and state private and run the pinned code. Never point a proof at production, shared dev or a customer system, and don't reuse ordinary app credentials. If you can't isolate it, block the run.
+
+## Run output
+
+Each run writes one folder, `<out>/<ID>/<run-id>/` (`<out>` is `.proofs-out/` beside the `.proofs/` that holds the ticket):
+
+```
+<out>/<ID>/<run-id>/
+├── report.md                 one Result per AC, plus a Screenshots section when the browser checks took any
+├── screenshots/              AC1.png, AC1-2.png, ... only when the target profile's publicScreenshots rule matches the run
+└── diagnostics/              private (0o700 folder, 0o600 files)
+    ├── service.log           kept on failure, --debug, or any run without --redact
+    ├── playwright.log, bdd/, api/
+    └── screenshots/          screenshots of a run the publicScreenshots rule does not cover (kept even on a passing --redact run)
+```
+
+The browser adapter saves one screenshot per AC: the spec's own `proof.screenshot(locator, { mask })` calls, or, when a spec takes none, the final viewport of the page it used (see [`bdd/README.md`](bdd/README.md)). `<out>/runs.json`, `<out>/dashboard.html` and the ticket's `.proofs/<ID>/ledger.json` sit outside the run folder. `prune.mjs` deletes run folders older than 24 hours that `runs.json` no longer lists, screenshots included.
 
 ## How a run works
 
